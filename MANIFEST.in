@@ -1,0 +1,6 @@
+# The test suite is useless without its fixtures and shared conftest, and an
+# sdist that ships tests/ without them fails during collection.
+graft fixtures
+graft tests
+include LICENSE README.md
+global-exclude __pycache__ *.py[cod]

@@ -1,0 +1,121 @@
+[build-system]
+requires = ["setuptools>=77"]  # PEP 639 string-form license
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gpu-extract"
+version = "0.1.0"
+description = "Pull GPU machine code out of the containers it ships in"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "AGPL-3.0-or-later"
+authors = [{ name = "Christopher Wright" }]
+keywords = [
+    "gpu",
+    "reverse-engineering",
+    "cubin",
+    "fatbin",
+    "hsaco",
+    "hip",
+    "zebin",
+    "spirv",
+    "ptx",
+    "metal",
+    "onnx",
+    "tensorrt",
+    "vbios",
+    "firmware",
+]
+classifiers = [
+    # 0.1.0, and six of the eighteen plugins have no committed fixture.
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Information Technology",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Security",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+    "Topic :: System :: Hardware",
+]
+dependencies = [
+    "loguru>=0.7",
+    # AMD code objects carry their target in msgpack-encoded HSA metadata.
+    # Without it the arch falls back to ELF e_flags, which reports gfx940 as
+    # gfx1101 -- a wrong answer rather than a missing one, so it is required.
+    "msgpack>=1.0",
+]
+
+[project.optional-dependencies]
+# Windows PE host binaries. Without it the PE plugin still loads, but its
+# detect() returns False for every file, so PE input is silently skipped.
+# Everything else works without it.
+pe = ["pefile>=2023.2.7"]
+dev = [
+    "pytest>=8",
+    "pytest-cov",
+    "mypy==2.1.0",
+    "black==24.10.0",
+    "flake8==7.1.1",
+    "isort==5.13.2",
+    "bandit[toml]",
+    "pip-audit",
+    "pre-commit",
+    "pefile>=2023.2.7",  # so the PE tests actually run
+]
+
+[project.urls]
+Homepage = "https://github.com/xpu-forge/gpu-extract"
+
+# Discovery group. A caller iterates this to find every available extractor.
+[project.entry-points."gpu_extract.plugins"]
+amd_clang_bundle = "gpu_extract.plugins.amd_clang_bundle:AmdClangBundleIngestPlugin"
+amd_offload = "gpu_extract.plugins.amd_offload:AmdOffloadIngestPlugin"
+cubin = "gpu_extract.plugins.cubin:CubinIngestPlugin"
+falcon = "gpu_extract.plugins.falcon:FalconIngestPlugin"
+fatbin = "gpu_extract.plugins.fatbin:FatbinIngestPlugin"
+gsp_riscv = "gpu_extract.plugins.gsp:GspRiscvIngestPlugin"
+host_elf = "gpu_extract.plugins.host_elf:HostElfIngestPlugin"
+macho_host = "gpu_extract.plugins.macho_host:MachoHostIngestPlugin"
+nvgi_vbios = "gpu_extract.plugins.nvgi:NvgiVbiosIngestPlugin"
+onnx = "gpu_extract.plugins.onnx:OnnxIngestPlugin"
+pe_host = "gpu_extract.plugins.pe_host:PeHostIngestPlugin"
+ptx = "gpu_extract.plugins.ptx:PtxIngestPlugin"
+pytorch = "gpu_extract.plugins.pytorch:PyTorchIngestPlugin"
+safetensors = "gpu_extract.plugins.safetensors:SafetensorsIngestPlugin"
+spirv = "gpu_extract.plugins.spirv:SpirvIngestPlugin"
+tensorrt = "gpu_extract.plugins.tensorrt:TensorRTIngestPlugin"
+tflite = "gpu_extract.plugins.tflite:TfliteIngestPlugin"
+ze_binary = "gpu_extract.plugins.ze_binary:ZeBinaryIngestPlugin"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+gpu_extract = ["py.typed"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+
+[tool.black]
+line-length = 120
+target-version = ["py311"]
+
+[tool.isort]
+profile = "black"
+line_length = 120
+
+[tool.bandit]
+exclude_dirs = ["tests", "fixtures"]
+
+[tool.mypy]
+files = ["src"]
+python_version = "3.11"
+disallow_untyped_defs = true
+warn_unused_ignores = true
+
+# pefile ships no type information; the PE plugin degrades gracefully when it
+# is absent, so its import is deliberately untyped rather than stubbed here.
+[[tool.mypy.overrides]]
+module = "pefile"
+ignore_missing_imports = true
