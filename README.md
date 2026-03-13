@@ -75,7 +75,7 @@ framework.
 
 | format | what it logs |
 |---|---|
-| PyTorch (`.pt`/`.pth`/`.ckpt`) | the archive version, plus a warning if the pickle stream contains bytes common to RCE chains — that is a byte scan, not a pickle disassembly, so treat a hit as a prompt to look, not a finding |
+| PyTorch (`.pt`/`.pth`/`.ckpt`) | the archive version, plus a warning naming any opcode common to RCE chains (`GLOBAL`, `REDUCE`, `NEWOBJ`, …) that the pickle stream actually contains. The stream is decoded with `pickletools.genops` — a pure decoder that builds no object, calls nothing the stream names and imports no module it mentions, so it is safe on hostile input. A hit is a surface, not a verdict: a legitimate checkpoint can hold a `GLOBAL`/`REDUCE` pair, and following the operands to say *which* callable is named is not implemented |
 | safetensors | the producing framework and the tensor count |
 | ONNX — **experimental** | ir_version, producer name and version, opset imports |
 | TFLite — **experimental** | the schema version and file identifier |
@@ -101,10 +101,16 @@ went undetected by every plugin until this was fixed.
 `falcon`, `gsp`, `nvgi`, `onnx`, `tensorrt` and `tflite` are marked
 experimental above. They are kept deliberately, but the marking is the point:
 none of them has a committed fixture, so nothing in the test suite runs them
-against a real file, and `gsp` and `nvgi` have no test coverage at all. They
-were written against a handful of real images — one A100 VBIOS, two GSP
-firmware builds — for formats that are undocumented. Everything not marked
-experimental is exercised by a committed fixture on every test run.
+against a real file of that format. They were written against a handful of real
+images — one A100 VBIOS, two GSP firmware builds — for formats that are
+undocumented, and what the suite can hold them to is their behaviour on
+synthesised containers and on input that is *not* theirs. That second half
+matters more than it sounds: each of these detects by name or by a short magic,
+and each has been caught claiming ordinary files.
+
+Everything not marked experimental is exercised by a committed fixture on every
+test run — `test_every_non_experimental_plugin_has_a_committed_fixture` in
+`tests/test_ingest_matrix.py` fails if that stops being true.
 
 ## Disassembling what comes out
 
@@ -122,8 +128,14 @@ Each ships a Ghidra loader, so a blob written to disk opens directly.
 
 Plugins are found through the `gpu_extract.plugins` entry point, so a third
 party can add a container without this package knowing about it. Implement
-`detect()` and `extract()` from `gpu_extract.base.IngestPlugin`, register the
+`detect()` and `extract()` from `gpu_extract.ExtractorPlugin`, register the
 entry point, and `iter_plugins()` will pick it up.
+
+(`gpu_extract.base.IngestPlugin` is the same object under the name the protocol
+had before the package settled on "extract" as its verb. It is kept so an
+out-of-tree plugin written against the old name still type-checks, and it is
+not exported from the package root; `ExtractorPlugin` is the name to write
+new code against.)
 
 ## Install
 

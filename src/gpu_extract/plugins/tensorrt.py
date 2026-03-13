@@ -85,18 +85,27 @@ class TensorRTIngestPlugin:
 
     name: str = "tensorrt"
     supported_extensions: set[str] = _TENSORRT_EXTENSIONS
-    supported_magic_bytes: list[bytes] = list(_KNOWN_MAGICS)
+    # sorted, not list(frozenset): this is public protocol surface, and an
+    # unordered source makes it reorder per process under hash randomisation.
+    supported_magic_bytes: list[bytes] = sorted(_KNOWN_MAGICS)
 
     def detect(self, source_path: Path, content_head: bytes) -> bool:
-        # Extension is the strongest signal — TensorRT tooling
-        # standardizes on ``.engine`` or ``.plan``. Magic-only detection
-        # picks up the extensionless case, which is rare but does occur
-        # in CI artifact archives.
-        if source_path.suffix.lower() in _TENSORRT_EXTENSIONS:
-            return True
+        """Claim a file only when its bytes say so.
+
+        The extension used to be sufficient on its own, and the magic test was
+        a substring search over the first few kilobytes. Between them they
+        claimed any file named ``*.plan`` -- including plain text -- and any
+        extensionless file with ``de ad be ef`` anywhere near its start. Both
+        were reported as ``trt_engine`` with the whole input as the blob.
+
+        An engine begins with its magic. Requiring it at offset zero costs
+        nothing real and stops the fabrication; the extension now narrows the
+        search rather than substituting for it.
+        """
+
         if len(content_head) < _MIN_REASONABLE_SIZE:
             return False
-        return any(magic in content_head[:_MAX_HEADER_SCAN] for magic in _KNOWN_MAGICS)
+        return any(content_head.startswith(magic) for magic in _KNOWN_MAGICS)
 
     def extract(self, source_path: Path) -> Iterator[GPUCodeBlob]:
         try:

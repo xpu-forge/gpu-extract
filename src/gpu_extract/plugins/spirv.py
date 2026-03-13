@@ -54,6 +54,13 @@ HEADER_BYTES = HEADER_WORDS * 4
 OP_ENTRY_POINT = 15
 
 
+# Refuse rather than die. A bare read_bytes() on a huge sparse file raises
+# MemoryError, which is not an ExtractError, so it escapes extract_blobs()
+# and ends the caller's directory sweep on the first bad file. The hardened
+# plugins here all cap before they read; these were the stragglers.
+_MAX_SPIRV_BYTES = 268435456
+
+
 class SpirvIngestPlugin:
     """Ingest plugin for ``.spv`` SPIR-V modules (record-only)."""
 
@@ -73,9 +80,18 @@ class SpirvIngestPlugin:
     def extract(self, source_path: Path) -> Iterator[GPUCodeBlob]:
         """Parse the header + entry-point instructions."""
         try:
+            size = source_path.stat().st_size
+        except OSError as exc:
+            raise ExtractError(f"Cannot stat {source_path}: {exc}") from exc
+        if size > _MAX_SPIRV_BYTES:
+            raise ExtractError(f"SPIR-V module {source_path} is {size} bytes, past the {_MAX_SPIRV_BYTES}-byte cap")
+
+        try:
             raw = source_path.read_bytes()
         except OSError as exc:
             raise ExtractError(f"Failed to read SPIR-V file {source_path}: {exc}") from exc
+        except MemoryError as exc:
+            raise ExtractError(f"SPIR-V module {source_path} is too large to read") from exc
 
         endian, version, generator, bound, entries = self._parse(raw, source_path)
 

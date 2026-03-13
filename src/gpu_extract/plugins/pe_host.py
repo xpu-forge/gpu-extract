@@ -26,9 +26,9 @@ from pathlib import Path
 
 from loguru import logger
 
-from gpu_extract._safe import Budget, unpack_at
+from gpu_extract._safe import Budget, DisjointRanges, conflicting_extents, read_slice, unpack_at
 from gpu_extract._sections import pe_names
-from gpu_extract.exceptions import ExtractError
+from gpu_extract.exceptions import ExtractError, UnsupportedFormatError
 from gpu_extract.plugins.amd_clang_bundle import CLANG_OFFLOAD_MAGIC, AmdClangBundleIngestPlugin
 from gpu_extract.plugins.fatbin import FATBIN_MAGIC, FatbinIngestPlugin
 from gpu_extract.types import GPUCodeBlob
@@ -57,6 +57,14 @@ _GPU_SECTION_PREFIXES: tuple[str, ...] = tuple(sorted(pe_names()))
 _MAX_PE_HEADER_BYTES = 16 * 1024 * 1024
 _MAX_PE_BYTES = 2 * 1024 * 1024 * 1024
 
+# The ``PE\0\0`` signature plus IMAGE_FILE_HEADER is 24 bytes and one
+# IMAGE_SECTION_HEADER is 40; both sizes are fixed by the PE/COFF
+# specification. Together with e_lfanew and SizeOfOptionalHeader they give the
+# end of the section table, which is the first offset a section's raw data may
+# occupy.
+_PE_SIG_AND_COFF_SIZE = 24
+_SECTION_HEADER_SIZE = 40
+
 
 class PeHostIngestPlugin:
     """Ingest plugin for Windows PE host binaries (.dll, .exe) with GPU code."""
@@ -84,6 +92,12 @@ class PeHostIngestPlugin:
         require the file to contain at least one of our recognized GPU
         section-name prefixes before firing; a plain Windows binary
         with no GPU code is out of scope.
+
+        The section list it asks for is the validated one :meth:`extract`
+        works from, so a PE whose only GPU-named section declares an extent
+        the file cannot hold is not claimed here either -- the two agree on
+        every input rather than one of them promising bytes the other
+        refuses to produce.
         """
         if len(content_head) < 0x40 or content_head[:2] != PE_DOS_MAGIC:
             return False
@@ -105,11 +119,31 @@ class PeHostIngestPlugin:
         if pe_sig != b"PE\x00\x00":
             return False
 
-        return bool(self._gpu_section_names(source_path))
+        try:
+            return bool(self._gpu_sections(source_path))
+        except UnsupportedFormatError as exc:
+            # pefile is an optional dependency and this plugin cannot read a
+            # PE without it. detect() answers "should extract() be called",
+            # and without the parser the answer is no -- but said out loud,
+            # because the file may well have carried GPU code. The blanket
+            # ``except Exception`` this replaces reported "no GPU code here"
+            # for every internal failure, missing pefile included.
+            logger.warning("pe_host: {}", exc)
+            return False
+        except ExtractError as exc:
+            logger.warning("pe_host: {} is not a readable PE: {}", source_path, exc)
+            return False
 
     def extract(self, source_path: Path) -> Iterator[GPUCodeBlob]:
-        """Yield one blob per recognized GPU section payload."""
-        pe = self._load_pe_headers(source_path)
+        """Yield one blob per recognized GPU section payload.
+
+        Raises :class:`~gpu_extract.exceptions.UnsupportedFormatError` when
+        ``pefile`` is not installed, and :class:`ExtractError` when the file is
+        not a readable PE.
+        """
+        sections = self._gpu_sections(source_path)
+        if not sections:
+            return
         try:
             raw = source_path.read_bytes()
         except OSError as exc:
@@ -119,15 +153,22 @@ class PeHostIngestPlugin:
 
         budget = Budget(len(raw), what=f"PE {source_path.name}")
 
-        for section in pe.sections:
-            sec_name = self._section_name(section)
-            if not _is_gpu_section(sec_name):
-                continue
-
-            sec_offset = int(section.PointerToRawData)
-            sec_size = int(section.SizeOfRawData)
-            sec_data = raw[sec_offset : sec_offset + sec_size]
-            if not sec_data:
+        for sec_name, sec_offset, sec_size in sections:
+            # _gpu_sections has already checked this extent against the file's
+            # length, and dropped anything that did not fit. read_slice checks
+            # it again against the bytes actually in hand: the length used for
+            # validation came from stat(), and a file rewritten between that
+            # call and this read can be shorter than it was. A raw slice would
+            # quietly hand back whatever survived and emit it as the section.
+            try:
+                sec_data = read_slice(
+                    raw,
+                    sec_offset,
+                    sec_size,
+                    f"pe_host: {source_path.name} section {sec_name!r}",
+                )
+            except ExtractError as exc:
+                logger.warning("pe_host: {}; skipping the section", exc)
                 continue
 
             # One {} over .hex(), not four {:02x} over unpacked bytes: loguru
@@ -209,27 +250,113 @@ class PeHostIngestPlugin:
         blob.extraction_method = self.name
         return blob
 
-    def _gpu_section_names(self, path: Path) -> list[str]:
-        """Return the recognized GPU section names in this PE.
+    def _gpu_sections(self, path: Path) -> list[tuple[str, int, int]]:
+        """Return ``[(name, offset, size), ...]`` for this PE's usable GPU sections.
 
-        Shared by :meth:`detect` and, indirectly, :meth:`extract`, so the two
-        answer the same question.  The blanket ``except Exception`` this
-        replaces reported "no GPU code here" for every internal failure --
-        including a missing ``pefile`` -- so a genuine GPU binary was silently
-        skipped rather than reported.
+        Shared by :meth:`detect` and :meth:`extract` so the two answer the same
+        question, and the single place a section's declared file extent is
+        checked before anything slices the file with it.
+
+        ``PointerToRawData`` and ``SizeOfRawData`` are two fields of a section
+        header, which is to say two numbers the input chose. Sliced straight
+        out of the file they are forgiving in exactly the wrong way: a section
+        header pointing at offset 0 for the length of the file handed back the
+        whole image as that section's payload, and one declaring four
+        gigabytes handed back whatever followed the offset, silently truncated
+        to the end of the file, with nothing logged at any level. Either way
+        the bytes emitted are not the section's contents but are labelled as
+        if they were.
+
+        Three things are required of an extent, each a property of the format
+        rather than a size ceiling -- a legitimately large section passes all
+        three:
+
+        * it starts at or after the end of the section table, because the DOS
+          stub, the COFF and optional headers and the table itself are the
+          image's own bookkeeping and not section content;
+        * it ends within the file;
+        * it does not overlap any other section of the image, GPU-named or
+          not, so that no two headers can be the source of the same bytes.
+
+        A section that fails is dropped with a warning rather than aborting the
+        file, so one malformed header does not cost the sections around it. A
+        section with no raw data (``SizeOfRawData == 0``, e.g. ``.bss``) is
+        skipped silently; it carries no bytes to misattribute.
         """
+        pe = self._load_pe_headers(path)
         try:
-            pe = self._load_pe_headers(path)
-        except ExtractError as exc:
-            logger.warning("pe_host: {} is not a readable PE: {}", path, exc)
-            return []
-        except ImportError:
-            logger.warning(
-                "pe_host: pefile is not installed, so {} cannot be checked for GPU sections; " "install the 'pe' extra",
-                path,
+            file_size = path.stat().st_size
+        except OSError as exc:
+            raise ExtractError(f"Cannot stat PE file {path}: {exc}") from exc
+
+        headers = list(pe.sections)
+        try:
+            headers_end = (
+                int(pe.DOS_HEADER.e_lfanew)
+                + _PE_SIG_AND_COFF_SIZE
+                + int(pe.FILE_HEADER.SizeOfOptionalHeader)
+                + _SECTION_HEADER_SIZE * len(headers)
             )
-            return []
-        return [self._section_name(sec) for sec in pe.sections if _is_gpu_section(self._section_name(sec))]
+        except (AttributeError, TypeError, ValueError) as exc:
+            raise ExtractError(f"PE file {path} has no usable header geometry: {type(exc).__name__}: {exc}") from exc
+
+        extents: list[tuple[str, int, int]] = []
+        for section in headers:
+            name = self._section_name(section)
+            try:
+                offset = int(section.PointerToRawData)
+                size = int(section.SizeOfRawData)
+            except (AttributeError, TypeError, ValueError) as exc:
+                logger.warning("pe_host: {} section {!r} has unreadable raw-data fields: {}", path, name, exc)
+                offset, size = 0, 0
+            extents.append((name, offset, size))
+
+        spans: list[tuple[int, int, int]] = []
+        fits: list[bool] = []
+        for _name, offset, size in extents:
+            ok = size > 0 and headers_end <= offset <= file_size and size <= file_size - offset
+            fits.append(ok)
+            if ok:
+                spans.append((offset, offset + size, len(fits) - 1))
+        conflicted = conflicting_extents(spans)
+
+        usable: list[tuple[str, int, int]] = []
+        for idx, (name, offset, size) in enumerate(extents):
+            if not _is_gpu_section(name) or size == 0:
+                continue
+            if offset < headers_end:
+                logger.warning(
+                    "pe_host: {} puts section {!r} at offset {}, inside the image's own headers and "
+                    "section table (which end at {}); those bytes are not section content, so it is skipped",
+                    path,
+                    name,
+                    offset,
+                    headers_end,
+                )
+                continue
+            if not fits[idx]:
+                logger.warning(
+                    "pe_host: {} declares section {!r} as [{}, {}) of a {}-byte file; the extent does not "
+                    "fit, so it is skipped rather than truncated",
+                    path,
+                    name,
+                    offset,
+                    offset + size,
+                    file_size,
+                )
+                continue
+            if idx in conflicted:
+                logger.warning(
+                    "pe_host: {} section {!r} claims [{}, {}), which another section of the same image "
+                    "also claims; neither can be shown to own those bytes, so it is skipped",
+                    path,
+                    name,
+                    offset,
+                    offset + size,
+                )
+                continue
+            usable.append((name, offset, size))
+        return usable
 
     @staticmethod
     def _section_name(section: object) -> str:
@@ -278,9 +405,27 @@ class PeHostIngestPlugin:
         except OSError as exc:
             raise ExtractError(f"Failed to read PE file {path}: {exc}") from exc
 
+    @staticmethod
+    def _import_pefile():  # type: ignore[no-untyped-def]
+        """Return the ``pefile`` module, or say which extra installs it.
+
+        A bare ``ImportError`` used to leave :meth:`extract` -- an exception
+        type this package's callers are not asked to handle, naming a module
+        rather than the thing to install. ``UnsupportedFormatError`` is what
+        this case is for: the input *is* a container this package recognises,
+        it just cannot be unpacked as configured.
+        """
+        try:
+            import pefile
+        except ImportError as exc:
+            raise UnsupportedFormatError(
+                "reading Windows PE binaries needs the 'pefile' package: install gpu-extract[pe]"
+            ) from exc
+        return pefile
+
     @classmethod
     def _load_pe_headers(cls, path: Path):  # type: ignore[no-untyped-def]
-        import pefile
+        pefile = cls._import_pefile()
 
         data = cls._header_window(path)
         try:

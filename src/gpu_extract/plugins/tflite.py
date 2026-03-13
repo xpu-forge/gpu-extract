@@ -42,6 +42,13 @@ _TFLITE_IDENTIFIER_OFFSET = 4
 _MIN_REASONABLE_SIZE = 32
 
 
+# Refuse rather than die. A bare read_bytes() on a huge sparse file raises
+# MemoryError, which is not an ExtractError, so it escapes extract_blobs()
+# and ends the caller's directory sweep on the first bad file. The hardened
+# plugins here all cap before they read; these were the stragglers.
+_MAX_TFLITE_BYTES = 2147483648
+
+
 class TfliteIngestPlugin:
     """Detection-only ingest plugin for TFLite model files.
 
@@ -57,11 +64,10 @@ class TfliteIngestPlugin:
     def detect(self, source_path: Path, content_head: bytes) -> bool:
         if len(content_head) < _MIN_REASONABLE_SIZE:
             return False
-        # Extension is the strongest signal.
-        if source_path.suffix.lower() in _TFLITE_EXTENSIONS:
-            return True
-        # FlatBuffers file identifier at offset 4 is the canonical
-        # identification method per the FlatBuffers spec.
+        # The FlatBuffers file identifier at offset 4 is the canonical
+        # identification method per the spec, and it is four bytes at a fixed
+        # position -- there is no reason to accept an extension instead of it.
+        # Doing so meant anything named *.tflite was claimed sight unseen.
         return (
             len(content_head) >= _TFLITE_IDENTIFIER_OFFSET + len(_TFLITE_IDENTIFIER)
             and content_head[_TFLITE_IDENTIFIER_OFFSET : _TFLITE_IDENTIFIER_OFFSET + len(_TFLITE_IDENTIFIER)]
@@ -70,9 +76,26 @@ class TfliteIngestPlugin:
 
     def extract(self, source_path: Path) -> Iterator[GPUCodeBlob]:
         try:
+            size = source_path.stat().st_size
+        except OSError as exc:
+            logger.warning("tflite: cannot stat {}: {}", source_path, exc)
+            return
+        if size > _MAX_TFLITE_BYTES:
+            logger.warning(
+                "tflite: {} is {} bytes, past the {}-byte cap; not reading it",
+                source_path,
+                size,
+                _MAX_TFLITE_BYTES,
+            )
+            return
+
+        try:
             raw = source_path.read_bytes()
         except OSError as exc:
             logger.warning("tflite: read failed for {}: {}", source_path, exc)
+            return
+        except MemoryError:
+            logger.warning("tflite: {} is too large to read", source_path)
             return
 
         if len(raw) < _MIN_REASONABLE_SIZE:

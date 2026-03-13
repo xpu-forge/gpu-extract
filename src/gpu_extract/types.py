@@ -50,23 +50,82 @@ class GPUCodeBlob:
         ``falcon_fuc_raw``, ``falcon_hs_container``,
         ``falcon_hs_encrypted``.
 
+    ``target_arch``
+        What the bytes are *for*. Three different kinds of value share this
+        field, and a consumer that assumes only the first will be wrong about
+        a third of what this package produces:
+
+        * A real architecture -- ``sm_80``, ``gfx1100``, ``XeHPG``, ``fuc5``,
+          ``riscv64-libos-kernel``. This is what the field is for.
+        * A **format name standing in for an architecture**, where the bytes
+          are portable, or are not GPU code at all, or the architecture is
+          not recoverable: ``spirv`` (an IR, targeted at nothing in
+          particular), ``vbios`` (a whole firmware image), and
+          ``host_x86_oprom`` (an x86 option ROM, which is host code lifted out
+          of a GPU firmware image).
+        * ``"unknown"``, meaning the plugin looked and could not tell. An
+          ``.metallib`` reads this because the AGX generation is not always
+          recoverable; a zebin with no ``.note.intelgt.compat`` reads it
+          because IGC wrote the target nowhere else. It is deliberately not a
+          guess at a nearby generation.
+
     ``extraction_path``
-        Breadcrumbs from the input file down to these bytes. The first
-        element is always the source file's name; the rest name each
-        container that was opened on the way, in order. A cubin lifted
-        out of a fatbin inside a host ELF reads
-        ``["app.elf", ".nv_fatbin[0]", "entry_0_sm_80"]``; a file that was
-        the blob itself reads just ``["kernel.cubin"]``.
+        Breadcrumbs from the input file down to these bytes. The first element
+        is always the source file's name; the rest name each container that was
+        opened on the way, in order. A file that was the blob itself reads just
+        ``["kernel.cubin"]``.
+
+        **These strings are not a stable interface.** The package is 0.1.0 and
+        the shapes below are what the plugins happen to emit today; several
+        formats have arrived at different conventions for the same conceptual
+        step, and reconciling them is a change worth making before 1.0. Match
+        on ``extraction_method`` and ``container_format``, or read the
+        structured fields in ``container_metadata``. Parsing these strings will
+        break.
+
+        What is emitted today, by the step being described:
+
+        ==============================  ==================================================
+        step                            forms in use
+        ==============================  ==================================================
+        a section of a host binary      ``.nv_fatbin`` (ELF), ``pe_section:.nv_fatb``
+                                        (PE), ``macho_section:__nv_fatbin`` (Mach-O)
+        one entry of a fatbin           ``entry_0_sm_80``
+        one entry of a clang bundle     ``clang_bundle[1]:hipv4-amdgcn-amd-amdhsa--gfx900``
+        one code object found by scan   ``co_0``
+        one option ROM in a VBIOS       ``pci_oprom[1]@0x1e00``
+        one nested ELF in GSP firmware  the nested image's own name
+        ==============================  ==================================================
+
+        So a cubin lifted out of a fatbin inside a Windows host binary reads
+        ``["app.dll", "pe_section:.nv_fatb", "entry_0_sm_80"]``, and the same
+        cubin inside a Linux one reads ``["app.elf", ".nv_fatbin",
+        "entry_0_sm_80"]`` -- the same step, spelled two ways.
+
+    ``extraction_method``
+        The name of the plugin that produced this blob, and nothing else. It is
+        exactly one of the entry-point names in ``gpu_extract.plugins``, so
+        ``blob.extraction_method == plugin.name`` holds for every blob every
+        plugin here emits, and ``tests/test_field_conventions.py`` enforces it.
+
+        It once carried a dotted path suffix for plugins with more than one
+        internal route (``gsp_riscv.nested_elf``). Nothing emits one now: seven
+        plugins were putting something other than their own name here, which
+        collapsed three different provenances to ``"fatbin"`` and made the
+        field useless for the one question it answers. Which internal route
+        produced the bytes moved to ``container_metadata["extraction_variant"]``
+        -- ``nested_elf``, ``pci_oprom``, ``falcon_hs``, ``fatbin``,
+        ``clang_bundle`` and so on.
     """
 
     blob_id: str  # sha256 of raw_bytes
     vendor: str
-    target_arch: str  # sm_80, gfx1100, XeHPG, fuc5, vbios, "unknown", etc.
+    target_arch: str  # an arch (sm_80, gfx1100), a format standing in for one (spirv), or "unknown"
     container_format: str
     raw_bytes: bytes
     source_artifact: Path  # original input file
-    extraction_path: list[str]
-    extraction_method: str  # plugin that produced this; may carry a path suffix ("gsp_riscv.nested_elf")
+    extraction_path: list[str]  # breadcrumbs; the string shapes are NOT stable, see above
+    extraction_method: str  # the plugin that produced this, and only that
     container_metadata: dict[str, Any] = field(default_factory=dict)
 
     @classmethod
@@ -86,11 +145,23 @@ class GPUCodeBlob:
             "source_artifact": str(self.source_artifact),
             "extraction_path": list(self.extraction_path),
             "extraction_method": self.extraction_method,
-            "container_metadata": self.container_metadata,
+            # Copied for the same reason ``extraction_path`` is: the caller
+            # owns what it is handed. Returning the live dict let a consumer
+            # that tagged the serialised form -- adding a run id, say -- mutate
+            # the blob it came from. Shallow, matching the list above; a value
+            # nested inside is still shared.
+            "container_metadata": dict(self.container_metadata),
         }
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> GPUCodeBlob:
+        """Rebuild a blob from :meth:`to_dict` output.
+
+        This pair is the package's serialisation format, and the hardest thing
+        here to change after 1.0 -- anything that persists a blob or sends it
+        over a wire is holding these key names. ``tests/test_types.py``
+        round-trips it.
+        """
         raw = base64.b64decode(data["raw_bytes_b64"])
         return cls(
             blob_id=data["blob_id"],
@@ -101,5 +172,7 @@ class GPUCodeBlob:
             source_artifact=Path(data["source_artifact"]),
             extraction_path=list(data["extraction_path"]),
             extraction_method=data["extraction_method"],
-            container_metadata=data.get("container_metadata", {}),
+            # Likewise copied. Two blobs deserialised from one payload used to
+            # share a metadata dict, so annotating either one changed both.
+            container_metadata=dict(data.get("container_metadata", {})),
         )

@@ -40,8 +40,11 @@ __all__ = [
     "resolve_section_names",
 ]
 
-# Caps for the seek-based reader. e_shnum and e_shentsize are both 16-bit, so
-# no legal section table exceeds 4 MiB; the string table is bounded generously.
+# Caps for the seek-based reader, applied to the bytes actually read rather
+# than to the declared size: e_shnum and e_shentsize are both 16-bit, so a
+# *declared* table can name 4 GiB while the file holds a few hundred entries.
+# Clamping first and capping second means a truncated declaration reads as the
+# part that is present, and only a genuinely enormous table is refused.
 MAX_TABLE_BYTES = 64 * 1024 * 1024
 
 ELFCLASS32 = 1
@@ -194,6 +197,14 @@ def read_sections_from_file(
     section table, and the section-name string table, and nothing else.
 
     Returns ``(hdr, sections)`` with each section's ``name`` already resolved.
+
+    Truncation is clamped, exactly as :func:`parse_section_headers` clamps it.
+    That is not a detail: this function feeds ``detect()`` and the in-memory
+    one feeds ``extract()``, so a table declared past the end of the file used
+    to yield no sections here and every section that *was* present there. The
+    two halves of one plugin then disagreed about the same file -- ``detect``
+    said "no GPU code", ``extract`` on the same bytes found a ``.hip_fatbin``
+    -- and which answer a caller got depended on which half it called.
     """
     fh.seek(0)
     head = fh.read(64)
@@ -206,12 +217,15 @@ def read_sections_from_file(
     e_shnum = hdr["e_shnum"]
     if e_shoff == 0 or e_shentsize == 0 or e_shnum == 0:
         return hdr, []
+    if e_shoff < 0 or e_shoff >= file_size:
+        return hdr, []
 
-    table_bytes = e_shnum * e_shentsize
+    # Read what the file actually holds rather than what it claims, then walk
+    # the entries that fit.  ``parse_section_headers`` gets the same list from
+    # the same bytes because slicing clamps the same way.
+    table_bytes = min(e_shnum * e_shentsize, file_size - e_shoff)
     if table_bytes > max_table_bytes:
         raise ExtractError(f"ELF section table of {table_bytes} bytes is past the {max_table_bytes}-byte cap")
-    if e_shoff < 0 or e_shoff + table_bytes > file_size:
-        return hdr, []
 
     fh.seek(e_shoff)
     table = fh.read(table_bytes)

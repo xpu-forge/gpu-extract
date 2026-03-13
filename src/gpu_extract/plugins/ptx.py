@@ -58,6 +58,13 @@ _VERSION_RE = re.compile(r"(?:^|\n)[ \t]*\.version[ \t]+([0-9]+\.[0-9]+)")
 _SM_RE = re.compile(r"sm_[0-9]+[a-z]?")
 
 
+# Refuse rather than die. A bare read_bytes() on a huge sparse file raises
+# MemoryError, which is not an ExtractError, so it escapes extract_blobs()
+# and ends the caller's directory sweep on the first bad file. The hardened
+# plugins here all cap before they read; these were the stragglers.
+_MAX_PTX_BYTES = 268435456
+
+
 class PtxIngestPlugin:
     """Ingest plugin for ``.ptx`` text files (record-only)."""
 
@@ -92,9 +99,18 @@ class PtxIngestPlugin:
     def extract(self, source_path: Path) -> Iterator[GPUCodeBlob]:
         """Parse directives and yield one :class:`GPUCodeBlob`."""
         try:
+            size = source_path.stat().st_size
+        except OSError as exc:
+            raise ExtractError(f"Cannot stat {source_path}: {exc}") from exc
+        if size > _MAX_PTX_BYTES:
+            raise ExtractError(f"PTX module {source_path} is {size} bytes, past the {_MAX_PTX_BYTES}-byte cap")
+
+        try:
             raw = source_path.read_bytes()
         except OSError as exc:
             raise ExtractError(f"Failed to read PTX file {source_path}: {exc}") from exc
+        except MemoryError as exc:
+            raise ExtractError(f"PTX module {source_path} is too large to read") from exc
 
         try:
             text = raw.decode("ascii", errors="replace")

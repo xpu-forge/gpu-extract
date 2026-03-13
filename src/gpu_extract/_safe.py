@@ -39,9 +39,11 @@ __all__ = [
     "Budget",
     "DisjointRanges",
     "MAX_BLOBS_PER_CONTAINER",
+    "MAX_ENTRIES_PER_CONTAINER",
     "OUTPUT_SIZE_FLOOR",
     "OUTPUT_SIZE_RATIO",
     "check_range",
+    "conflicting_extents",
     "read_slice",
     "u8",
     "u16",
@@ -60,11 +62,32 @@ OUTPUT_SIZE_RATIO: Final = 8
 
 # Small inputs need an absolute floor or the ratio alone would reject a
 # legitimately expansive parse of a few-kilobyte container.
-OUTPUT_SIZE_FLOOR: Final = 64 * 1024 * 1024
+#
+# The floor was 64 MiB, which meant the ratio could not bind below an 8 MiB
+# input -- and no artifact comes close: the largest single output in an
+# earlier, larger fixture set was 630,632 bytes, at a ratio of 1.0, and the
+# largest fixture in the repo is 26,520 bytes.  A ceiling that no real input
+# can approach is not a ceiling; every measured amplification bomb (3,530x out
+# of 1.3 MiB, 20,000 payloads out of 480 KiB) sat far beneath it.
+#
+# 1 MiB keeps the floor above every observed absolute output with room to
+# spare, and hands anything larger than 128 KiB straight to the 8x ratio --
+# which is itself 8x the worst ratio ever measured.  A container is refused
+# only when it asks for more than eight times its own size *and* more than a
+# megabyte, which no artifact in that fixture set did.
+OUTPUT_SIZE_FLOOR: Final = 1024 * 1024
 
 # No real container in any supported format carries thousands of payloads.
 # The cap exists so a parser cannot be walked into emitting one blob per byte.
 MAX_BLOBS_PER_CONTAINER: Final = 4096
+
+# How many directory entries a parser may *examine* in one container, as
+# opposed to emit.  A container that describes 20,000 entries it will skip
+# costs nothing per entry but is not a real artifact either, and a parser that
+# keeps walking is a parser that can be kept busy.  65,536 is the ceiling an
+# ELF section table can reach (``e_shnum`` is 16-bit), so it bounds the
+# largest legitimate directory any format here carries.
+MAX_ENTRIES_PER_CONTAINER: Final = 65536
 
 
 # ---------------------------------------------------------------------------
@@ -143,6 +166,7 @@ class Budget:
         *,
         what: str = "container",
         max_blobs: int = MAX_BLOBS_PER_CONTAINER,
+        max_entries: int = MAX_ENTRIES_PER_CONTAINER,
         ratio: int = OUTPUT_SIZE_RATIO,
         floor: int = OUTPUT_SIZE_FLOOR,
     ) -> None:
@@ -150,8 +174,10 @@ class Budget:
         self.input_size = input_size
         self.max_bytes = max(floor, input_size * ratio)
         self.max_blobs = max_blobs
+        self.max_entries = max_entries
         self.emitted_bytes = 0
         self.emitted_blobs = 0
+        self.walked_entries = 0
 
     def take(self, n_bytes: int) -> None:
         """Account for one blob of *n_bytes*; raise when over budget."""
@@ -168,6 +194,21 @@ class Budget:
             )
         self.emitted_bytes += n_bytes
         self.emitted_blobs += 1
+
+    def step(self) -> None:
+        """Account for one directory entry *examined*; raise when over budget.
+
+        :meth:`take` counts what a parser emits, which says nothing about a
+        container that describes tens of thousands of entries it will skip.
+        A parser walking a directory calls this once per entry, before it
+        decides whether the entry is worth anything.
+        """
+        self.walked_entries += 1
+        if self.walked_entries > self.max_entries:
+            raise ExtractError(
+                f"{self.what}: refusing to walk more than {self.max_entries} entries "
+                f"in a {self.input_size}-byte input"
+            )
 
     def would_exceed(self, n_bytes: int) -> bool:
         """Return whether taking *n_bytes* would breach the budget."""
@@ -206,3 +247,35 @@ class DisjointRanges:
 
     def __len__(self) -> int:
         return len(self._starts)
+
+
+def conflicting_extents(spans: list[tuple[int, int, int]]) -> set[int]:
+    """Return the ids of the ``(start, end, id)`` extents that overlap another.
+
+    :class:`DisjointRanges` is this package's record of "these bytes are
+    already spoken for", and it is what does the detection. It names the pair
+    but not which half is the intruder, and blaming whichever was claimed
+    second is wrong exactly when it matters: a section that swallows its
+    neighbours usually starts earliest and so claims first. Both sides are
+    recorded instead, and every extent that overlaps anything is refused -- if
+    two records claim the same bytes, neither can be shown to own them.
+
+    Lives here rather than in a plugin because all three host formats need it.
+    ELF, PE and Mach-O each describe their sections as an offset and a length
+    the input chose, each was reading those two numbers as a slice, and a slice
+    is forgiving in exactly the wrong way -- so each grew the same helper. Three
+    copies of one rule is how the three drift apart, which is the defect the
+    shared section-name table was created to fix one layer up.
+    """
+    layout = DisjointRanges()
+    accepted: list[tuple[int, int, int]] = []
+    conflicted: set[int] = set()
+    for start, end, ident in sorted(spans):
+        try:
+            layout.claim(start, end - start, f"extent {ident}")
+        except ExtractError:
+            conflicted.add(ident)
+            conflicted.update(i for other_start, other_end, i in accepted if other_start < end and start < other_end)
+            continue
+        accepted.append((start, end, ident))
+    return conflicted

@@ -43,6 +43,7 @@ from typing import Any
 from loguru import logger
 
 from gpu_extract import _elf, _sections
+from gpu_extract._safe import Budget, DisjointRanges, u16
 from gpu_extract.exceptions import ExtractError
 from gpu_extract.plugins.amd_offload import iter_elf_notes
 from gpu_extract.types import GPUCodeBlob
@@ -152,6 +153,11 @@ _HOST_OFFLOAD_SECTIONS = frozenset(name for name in _sections.elf_names() if "in
 
 #: Same ceiling the AMD host-ELF detector uses.
 _MAX_HOST_ELF_BYTES = 2 * 1024 * 1024 * 1024
+
+#: And the same ceiling on what ``extract`` will read in.  This plugin used to
+#: call ``read_bytes()`` bare, so a sparse ELF raised ``MemoryError`` -- not an
+#: ``ExtractError``, so it escaped and ended the caller's directory sweep.
+_MAX_ZE_BINARY_BYTES = _MAX_HOST_ELF_BYTES
 
 # oneAPI offload bundle magic (appears in host ELF sections)
 ONEAPI_OFFLOAD_MAGIC = b"__CLANG_OFFLOAD_BUNDLE__"
@@ -278,10 +284,10 @@ class ZeBinaryIngestPlugin:
             return False
         # e_machine at offset 18 (always 2 bytes)
         ei_data = content_head[5]
-        fmt = "<H" if ei_data == ELFDATA2LSB else ">H"
+        endian = "<" if ei_data == ELFDATA2LSB else ">"
         try:
-            e_machine = struct.unpack_from(fmt, content_head, 18)[0]
-        except struct.error:
+            e_machine = u16(content_head, 18, endian, "ZE binary e_machine")
+        except ExtractError:
             return False
         if e_machine == EM_INTELGT:
             return True
@@ -329,20 +335,26 @@ class ZeBinaryIngestPlugin:
     def extract(self, source_path: Path) -> Iterator[GPUCodeBlob]:
         """Read a ZE binary file and yield :class:`GPUCodeBlob` instances."""
         try:
+            size = source_path.stat().st_size
+        except OSError as exc:
+            raise ExtractError(f"Failed to stat ZE binary file {source_path}: {exc}") from exc
+        if size > _MAX_ZE_BINARY_BYTES:
+            raise ExtractError(f"ZE binary {source_path} is {size} bytes, past the {_MAX_ZE_BINARY_BYTES}-byte cap")
+
+        try:
             raw = source_path.read_bytes()
         except OSError as exc:
             raise ExtractError(f"Failed to read ZE binary file {source_path}: {exc}") from exc
+        except MemoryError as exc:
+            raise ExtractError(f"ZE binary {source_path} does not fit in memory") from exc
 
         if len(raw) < 20:
             raise ExtractError(f"File too small to be a valid ZE binary: {source_path}")
 
         # Check if this is a direct EM_INTELGT ELF
         ei_data = raw[5]
-        fmt = "<H" if ei_data == ELFDATA2LSB else ">H"
-        try:
-            e_machine = struct.unpack_from(fmt, raw, 18)[0]
-        except struct.error:
-            raise ExtractError(f"Failed to parse ELF header: {source_path}")
+        endian = "<" if ei_data == ELFDATA2LSB else ">"
+        e_machine = u16(raw, 18, endian, "ZE binary e_machine")
 
         if e_machine == EM_INTELGT:
             yield from self._extract_ze_binary(raw, source_path)
@@ -373,6 +385,17 @@ class ZeBinaryIngestPlugin:
     def _extract_oneapi_offload(self, raw: bytes, source_path: Path) -> Iterator[GPUCodeBlob]:
         """Scan a host ELF for embedded oneAPI offload bundles containing
         Intel GPU device images.
+
+        Bounded by :class:`~gpu_extract._safe.Budget` and
+        :class:`~gpu_extract._safe.DisjointRanges`, which this plugin was not
+        using at all.  A section header names an arbitrary ``(sh_offset,
+        sh_size)`` and ``e_shnum`` is 16-bit, so a host ELF may declare tens of
+        thousands of offload sections that all point at the same zebin: 4,500
+        of them over one 1 MiB payload turned a 1.3 MiB input into 4.7 GB of
+        identical blobs, an amplification of 3,530x, in three seconds.  Two
+        payloads carved out of one container describe distinct regions of it,
+        so the second claim on a region is malformed rather than merely
+        wasteful, and the running total is budgeted against the input besides.
         """
         # Parse host ELF section headers to find offload sections
         try:
@@ -393,7 +416,11 @@ class ZeBinaryIngestPlugin:
 
         _elf.resolve_section_names(raw, sections, hdr.get("e_shstrndx", 0))
 
+        budget = Budget(len(raw), what=f"oneAPI host ELF {source_path.name}")
+        claimed = DisjointRanges()
+
         for sec in sections:
+            budget.step()
             name = sec.get("name", "")
             # Look for sections containing offload bundles or embedded ZE binaries.
             # The icpx/dpcpp toolchain emits a handful of section families
@@ -416,30 +443,39 @@ class ZeBinaryIngestPlugin:
 
             sec_offset = sec["sh_offset"]
             sec_size = sec["sh_size"]
-            if sec_offset + sec_size > len(raw):
+            if sec_offset < 0 or sec_size < 0 or sec_offset + sec_size > len(raw):
+                continue
+            if sec_size < 20:
                 continue
 
-            sec_data = raw[sec_offset : sec_offset + sec_size]
+            # Read the machine type in place. Carving the section out first
+            # meant copying it for every candidate, including the ones that
+            # turn out not to be device code at all.
+            if raw[sec_offset : sec_offset + 4] != b"\x7fELF":
+                continue
+            try:
+                e_mach = u16(raw, sec_offset + 18, "<", "embedded zebin e_machine")
+            except ExtractError:
+                continue
+            if e_mach != EM_INTELGT:
+                continue
 
-            # Check if the section data is itself an Intel GPU ELF
-            if len(sec_data) >= 20 and sec_data[:4] == b"\x7fELF":
-                try:
-                    e_mach = struct.unpack_from("<H", sec_data, 18)[0]
-                except struct.error:
-                    continue
-                if e_mach == EM_INTELGT:
-                    target_arch = self._detect_arch(sec_data)
-                    metadata = self._parse_metadata(sec_data)
-                    yield GPUCodeBlob.from_bytes(
-                        sec_data,
-                        vendor="intel",
-                        target_arch=target_arch,
-                        container_format="ze_binary",
-                        source_artifact=source_path,
-                        extraction_path=[source_path.name, name],
-                        extraction_method="ze_binary",
-                        container_metadata=metadata,
-                    )
+            # Claim the region before carving it, so a table whose sections
+            # all name the same bytes is refused rather than emitted N times.
+            claimed.claim(sec_offset, sec_size, f"oneAPI offload section {name!r}")
+            budget.take(sec_size)
+
+            sec_data = raw[sec_offset : sec_offset + sec_size]
+            yield GPUCodeBlob.from_bytes(
+                sec_data,
+                vendor="intel",
+                target_arch=self._detect_arch(sec_data),
+                container_format="ze_binary",
+                source_artifact=source_path,
+                extraction_path=[source_path.name, name],
+                extraction_method="ze_binary",
+                container_metadata=self._parse_metadata(sec_data),
+            )
 
     # ------------------------------------------------------------------
     # Architecture detection

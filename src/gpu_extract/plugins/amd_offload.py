@@ -25,6 +25,7 @@ from loguru import logger
 from gpu_extract import _elf
 from gpu_extract._safe import Budget, u16, u32, u64
 from gpu_extract.exceptions import ExtractError
+from gpu_extract.plugins.amd_clang_bundle import CLANG_OFFLOAD_MAGIC
 from gpu_extract.types import GPUCodeBlob
 
 # ---------------------------------------------------------------------------
@@ -68,6 +69,10 @@ STB_GLOBAL = 1
 # second per few megabytes; real sections hold a handful of code objects.
 _MAX_EMBEDDED_ELF_CANDIDATES = 100_000
 
+# A clang offload bundle puts its magic at the very start of the section.
+# Bounding the search keeps a large section from being rescanned for it.
+_BUNDLE_MAGIC_SEARCH_BYTES = 4096
+
 # Section names that indicate HIP fat binary content
 HIP_FATBIN_SECTIONS = frozenset(
     {
@@ -94,8 +99,15 @@ _MAX_HOST_ELF_BYTES = 2 * 1024 * 1024 * 1024
 # and put the GFX9 range where GFX11 actually lives, so 0x40 (gfx940, CDNA3)
 # came back as gfx1101, an RDNA3 consumer part. That was survivable only
 # because the HSA-note override usually corrects it; strip the note, or lose
-# msgpack, and the wrong answer is the answer. tests/test_mach_table.py pins
-# this against the corpus so it cannot drift again.
+# msgpack, and the wrong answer is the answer.
+#
+# tests/test_mach_table.py holds all 38 entries against a golden copy and
+# cross-checks 0x2c, 0x40 and 0x41 against the committed corpus. Be precise
+# about what that buys: three entries rest on real code objects that name
+# their own target, and the other 35 rest on a change detector. A golden copy
+# catches an accidental edit; it cannot catch an entry that was wrong when it
+# was written. The earlier version of this comment claimed the corpus pinned
+# the table, which was true of two entries out of 38.
 _AMDGPU_MACH_TO_GFX: dict[int, str] = {
     0x22: "gfx700",
     0x23: "gfx701",
@@ -189,6 +201,77 @@ def _split_target_id(target_id: str) -> tuple[str, list[str]]:
     processor, _, rest = target_id.partition(":")
     features = [feature for feature in rest.split(":") if feature]
     return processor.strip(), features
+
+
+def parse_gfx_target(data: bytes) -> str:
+    """Name the GFX target in an AMD code object's ``e_flags``, or ``"unknown"``."""
+    ei_class, endian, _ = _elf.elf_params(data)
+    # e_flags sits at 48 in a 64-bit header and 36 in a 32-bit one.
+    offset = 48 if ei_class == ELFCLASS64 else 36
+    try:
+        flags = u32(data, offset, endian, "AMD code object e_flags")
+    except ExtractError:
+        return "unknown"
+
+    return _AMDGPU_MACH_TO_GFX.get(flags & 0xFF, "unknown")
+
+
+def apply_hsa_target_override(data: bytes, gfx_target: str, metadata: dict[str, Any], what: str) -> str:
+    """Return the target the code object's own HSA note names, if it has one.
+
+    The ``e_flags`` mach value is not always a reliable GFX identifier -- the
+    encoding is compiler-version-dependent and occasionally wrong for
+    pre-release targets -- so when the HSA metadata NOTE is present it carries
+    the authoritative target triple and wins.
+
+    This used to live inline in the standalone-code-object path and nowhere
+    else, so every code object lifted out of a HIP host binary was labelled
+    from ``e_flags`` alone, the source the table above is documented as not
+    trusting.  Patching a real ``saxpy_gfx940.co``'s ``e_flags`` low byte to
+    ``0x41`` and leaving its HSA note saying gfx940 made the two paths
+    disagree about one file: ``gfx940`` standalone, ``gfx1100`` embedded.
+    It is one override, so it belongs in one place that both paths call.
+
+    *metadata* is updated in place with ``target_id`` and, when the triple
+    carries them, ``target_features``.
+    """
+    hsa = metadata.get("hsa")
+    if not isinstance(hsa, dict):
+        return gfx_target
+
+    hsa_target = hsa.get("amdhsa.target")
+    if not isinstance(hsa_target, str) or "--" not in hsa_target:
+        return gfx_target
+
+    target_id = hsa_target.rsplit("--", 1)[-1].strip()
+    hsa_gfx, features = _split_target_id(target_id)
+    if not hsa_gfx.startswith("gfx"):
+        return gfx_target
+
+    if gfx_target not in ("unknown", hsa_gfx):
+        logger.debug(
+            "AMD code object {}: e_flags gfx {!r} disagrees with HSA target {!r}; using HSA",
+            what,
+            gfx_target,
+            hsa_gfx,
+        )
+    metadata["target_id"] = target_id
+    if features:
+        metadata["target_features"] = features
+    return hsa_gfx
+
+
+def describe_code_object(data: bytes, what: str = "code object") -> tuple[str, dict[str, Any]]:
+    """Return ``(target_arch, metadata)`` for one AMD GPU code object.
+
+    The single answer to "what is this object and what does it target",
+    wherever the bytes came from: a standalone ``.co``, a byte-scanned host
+    ELF section, or an entry lifted out of a clang offload bundle by
+    :mod:`gpu_extract.plugins.host_elf`.
+    """
+    metadata = parse_code_object_metadata(data)
+    gfx_target = apply_hsa_target_override(data, parse_gfx_target(data), metadata, what)
+    return gfx_target, metadata
 
 
 class AmdOffloadIngestPlugin:
@@ -294,31 +377,7 @@ class AmdOffloadIngestPlugin:
 
     def _extract_code_object(self, raw: bytes, source_path: Path) -> Iterator[GPUCodeBlob]:
         """Extract a standalone AMD code object."""
-        gfx_target = self._parse_gfx_target(raw)
-        metadata = self._parse_metadata(raw)
-
-        # The ``e_flags`` mach value is not always a reliable GFX identifier
-        # (the encoding is compiler-version-dependent and occasionally wrong
-        # for pre-release targets).  When the HSA metadata NOTE is present
-        # it carries the authoritative target triple; prefer it.
-        hsa = metadata.get("hsa") if isinstance(metadata, dict) else None
-        if isinstance(hsa, dict):
-            hsa_target = hsa.get("amdhsa.target")
-            if isinstance(hsa_target, str) and "--" in hsa_target:
-                target_id = hsa_target.rsplit("--", 1)[-1].strip()
-                hsa_gfx, features = _split_target_id(target_id)
-                if hsa_gfx.startswith("gfx"):
-                    if gfx_target not in ("unknown", hsa_gfx):
-                        logger.debug(
-                            "AMD code object {}: e_flags gfx {!r} disagrees with HSA target {!r}; using HSA",
-                            source_path.name,
-                            gfx_target,
-                            hsa_gfx,
-                        )
-                    gfx_target = hsa_gfx
-                    metadata["target_id"] = target_id
-                    if features:
-                        metadata["target_features"] = features
+        gfx_target, metadata = describe_code_object(raw, source_path.name)
 
         yield GPUCodeBlob.from_bytes(
             raw,
@@ -365,6 +424,27 @@ class AmdOffloadIngestPlugin:
             if len(sec_data) < 4:
                 continue
 
+            if CLANG_OFFLOAD_MAGIC in sec_data[:_BUNDLE_MAGIC_SEARCH_BYTES]:
+                # host_elf owns this one. A .hip_fatbin holds a
+                # __CLANG_OFFLOAD_BUNDLE__, which is a directory: every entry's
+                # offset, size and target triple are written down. host_elf
+                # reads that directory; the scan below looks for a four-byte
+                # ELF magic and infers each object's extent from its own
+                # section table, falling back to a flat 4 KiB when there is
+                # none. Two plugins carving the same section produced every
+                # AMD blob in a real ROCm host binary twice, with disjoint
+                # metadata, so a consumer deduplicating by blob_id kept
+                # whichever copy it saw first and silently lost the other.
+                # The structural reader wins; what this path knew that it did
+                # not -- e_flags, the HSA note, kernel symbols -- reaches it
+                # through describe_code_object() instead.
+                logger.debug(
+                    "amd_offload: {} section {!r} holds a clang offload bundle; host_elf owns it",
+                    source_path.name,
+                    sec_name,
+                )
+                continue
+
             # The fat binary section contains one or more AMD code objects.
             # Jump between ELF magics with find() rather than stepping a byte
             # at a time: the old scan called _extract_elf_from_offset at every
@@ -405,8 +485,7 @@ class AmdOffloadIngestPlugin:
 
                     if co_machine == EM_AMDGPU:
                         co_data = sec_data[offset : offset + co_len]
-                        gfx_target = self._parse_gfx_target(co_data)
-                        metadata = self._parse_metadata(co_data)
+                        gfx_target, metadata = describe_code_object(co_data, f"{source_path.name}:{sec_name}+{offset}")
                         metadata["host_section"] = sec_name
                         metadata["embedded_offset"] = offset
 
@@ -500,129 +579,120 @@ class AmdOffloadIngestPlugin:
 
     def _parse_gfx_target(self, data: bytes) -> str:
         """Extract GFX target from ELF flags."""
-        ei_class, endian, _ = _elf.elf_params(data)
-        try:
-            if ei_class == ELFCLASS64:
-                if len(data) < 52:
-                    return "unknown"
-                flags = struct.unpack_from(f"{endian}I", data, 48)[0]
-            else:
-                if len(data) < 40:
-                    return "unknown"
-                flags = struct.unpack_from(f"{endian}I", data, 36)[0]
-        except struct.error:
-            return "unknown"
-
-        mach = flags & 0xFF
-        return _AMDGPU_MACH_TO_GFX.get(mach, "unknown")
+        return parse_gfx_target(data)
 
     def _parse_metadata(self, data: bytes) -> dict[str, Any]:
-        """Parse ELF sections to extract kernel names and metadata.
+        """Parse ELF sections to extract kernel names and metadata."""
+        return parse_code_object_metadata(data)
 
-        Looks for:
-        - ``.text`` section (kernel code in AMDGPU code objects)
-        - Symbol table entries of type FUNC
-        - ``.note`` sections (AMDGPU metadata)
-        """
-        metadata: dict[str, Any] = {}
 
-        try:
-            hdr = _elf.parse_elf_header(data)
-        except (ExtractError, struct.error, IndexError):
-            logger.debug("Failed to parse ELF header for AMD metadata extraction")
-            return metadata
+def parse_code_object_metadata(data: bytes) -> dict[str, Any]:
+    """Parse ELF sections to extract kernel names and metadata.
 
-        if "e_shoff" not in hdr:
-            return metadata
+    Looks for:
+    - ``.text`` section (kernel code in AMDGPU code objects)
+    - Symbol table entries of type FUNC
+    - ``.note`` sections (AMDGPU metadata)
+    """
+    metadata: dict[str, Any] = {}
 
-        endian = hdr["endian"]
-        ei_class = hdr["ei_class"]
-
-        try:
-            sections = _elf.parse_section_headers(data, hdr)
-        except (ExtractError, struct.error, IndexError):
-            logger.debug("Failed to parse AMD section headers")
-            return metadata
-
-        if not sections:
-            return metadata
-
-        _elf.resolve_section_names(data, sections, hdr.get("e_shstrndx", 0))
-
-        metadata["e_flags"] = hdr.get("e_flags", 0)
-
-        # Collect section info
-        section_info: list[dict[str, Any]] = []
-        for sec in sections:
-            name = sec.get("name", "")
-            section_info.append(
-                {
-                    "name": name,
-                    "type": sec["sh_type"],
-                    "offset": sec["sh_offset"],
-                    "size": sec["sh_size"],
-                }
-            )
-        metadata["sections"] = section_info
-
-        # Parse symbol table for function symbols
-        symtab_sec = None
-        strtab_sec = None
-        for sec in sections:
-            if sec["sh_type"] == SHT_SYMTAB:
-                symtab_sec = sec
-            if sec.get("name", "") == ".strtab" and sec["sh_type"] == SHT_STRTAB:
-                strtab_sec = sec
-
-        func_symbols: list[str] = []
-        if symtab_sec is not None:
-            if strtab_sec is None and symtab_sec["sh_link"] < len(sections):
-                strtab_sec = sections[symtab_sec["sh_link"]]
-
-            if strtab_sec is not None:
-                try:
-                    symbols = _elf.parse_symbol_table(data, symtab_sec, strtab_sec, endian, ei_class)
-                    for sym in symbols:
-                        if sym["type"] == STT_FUNC and sym["name"]:
-                            func_symbols.append(sym["name"])
-                except (ExtractError, struct.error, IndexError):
-                    logger.debug("Failed to parse AMD symbol table")
-
-        metadata["kernel_names"] = func_symbols
-
-        hsa_meta = self._extract_hsa_metadata(data, sections)
-        if hsa_meta is not None:
-            metadata["hsa"] = hsa_meta
-
+    try:
+        hdr = _elf.parse_elf_header(data)
+    except (ExtractError, struct.error, IndexError):
+        logger.debug("Failed to parse ELF header for AMD metadata extraction")
         return metadata
 
-    @staticmethod
-    def _extract_hsa_metadata(data: bytes, sections: list[dict[str, Any]]) -> dict[str, Any] | None:
-        """Return decoded AMD HSA metadata from an ELF NOTE section.
+    if "e_shoff" not in hdr:
+        return metadata
 
-        AMDGPU code objects carry their kernel metadata (argument layout,
-        LDS usage, codename, ISA version, etc.) inside a NOTE section
-        whose name is ``"AMDGPU"`` and whose type is
-        :data:`NT_AMDGPU_METADATA` (0x20).  The descriptor is a MSGPACK
-        blob.  We decode it once here so a caller gets the kernel
-        metadata as plain Python data and never has to know msgpack is
-        involved.  On any parse failure we return ``None`` and let
-        ingest proceed.
-        """
-        for sec in sections:
-            if sec.get("sh_type") != SHT_NOTE:
-                continue
-            note_bytes = data[sec["sh_offset"] : sec["sh_offset"] + sec["sh_size"]]
-            for name, note_type, desc in iter_elf_notes(note_bytes):
-                if name == "AMDGPU" and note_type == NT_AMDGPU_METADATA:
-                    try:
-                        import msgpack  # type: ignore[import-untyped]  # no stubs; local import keeps the hot path fast
+    endian = hdr["endian"]
+    ei_class = hdr["ei_class"]
 
-                        decoded = msgpack.unpackb(desc, raw=False)
-                    except Exception as exc:
-                        logger.debug("Failed to decode AMDGPU MSGPACK metadata: {}", exc)
-                        return None
-                    if isinstance(decoded, dict):
-                        return decoded
-                    return {"_raw": decoded}
-        return None
+    try:
+        sections = _elf.parse_section_headers(data, hdr)
+    except (ExtractError, struct.error, IndexError):
+        logger.debug("Failed to parse AMD section headers")
+        return metadata
+
+    if not sections:
+        return metadata
+
+    _elf.resolve_section_names(data, sections, hdr.get("e_shstrndx", 0))
+
+    metadata["e_flags"] = hdr.get("e_flags", 0)
+
+    # Collect section info
+    section_info: list[dict[str, Any]] = []
+    for sec in sections:
+        name = sec.get("name", "")
+        section_info.append(
+            {
+                "name": name,
+                "type": sec["sh_type"],
+                "offset": sec["sh_offset"],
+                "size": sec["sh_size"],
+            }
+        )
+    metadata["sections"] = section_info
+
+    # Parse symbol table for function symbols
+    symtab_sec = None
+    strtab_sec = None
+    for sec in sections:
+        if sec["sh_type"] == SHT_SYMTAB:
+            symtab_sec = sec
+        if sec.get("name", "") == ".strtab" and sec["sh_type"] == SHT_STRTAB:
+            strtab_sec = sec
+
+    func_symbols: list[str] = []
+    if symtab_sec is not None:
+        if strtab_sec is None and symtab_sec["sh_link"] < len(sections):
+            strtab_sec = sections[symtab_sec["sh_link"]]
+
+        if strtab_sec is not None:
+            try:
+                symbols = _elf.parse_symbol_table(data, symtab_sec, strtab_sec, endian, ei_class)
+                for sym in symbols:
+                    if sym["type"] == STT_FUNC and sym["name"]:
+                        func_symbols.append(sym["name"])
+            except (ExtractError, struct.error, IndexError):
+                logger.debug("Failed to parse AMD symbol table")
+
+    metadata["kernel_names"] = func_symbols
+
+    hsa_meta = extract_hsa_metadata(data, sections)
+    if hsa_meta is not None:
+        metadata["hsa"] = hsa_meta
+
+    return metadata
+
+
+def extract_hsa_metadata(data: bytes, sections: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Return decoded AMD HSA metadata from an ELF NOTE section.
+
+    AMDGPU code objects carry their kernel metadata (argument layout,
+    LDS usage, codename, ISA version, etc.) inside a NOTE section
+    whose name is ``"AMDGPU"`` and whose type is
+    :data:`NT_AMDGPU_METADATA` (0x20).  The descriptor is a MSGPACK
+    blob.  We decode it once here so a caller gets the kernel
+    metadata as plain Python data and never has to know msgpack is
+    involved.  On any parse failure we return ``None`` and let
+    ingest proceed.
+    """
+    for sec in sections:
+        if sec.get("sh_type") != SHT_NOTE:
+            continue
+        note_bytes = data[sec["sh_offset"] : sec["sh_offset"] + sec["sh_size"]]
+        for name, note_type, desc in iter_elf_notes(note_bytes):
+            if name == "AMDGPU" and note_type == NT_AMDGPU_METADATA:
+                try:
+                    import msgpack  # type: ignore[import-untyped]  # no stubs; local import keeps the hot path fast
+
+                    decoded = msgpack.unpackb(desc, raw=False)
+                except Exception as exc:
+                    logger.debug("Failed to decode AMDGPU MSGPACK metadata: {}", exc)
+                    return None
+                if isinstance(decoded, dict):
+                    return decoded
+                return {"_raw": decoded}
+    return None

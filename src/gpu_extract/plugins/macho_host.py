@@ -39,7 +39,7 @@ from typing import BinaryIO
 
 from loguru import logger
 
-from gpu_extract._safe import Budget, DisjointRanges, unpack_at
+from gpu_extract._safe import Budget, DisjointRanges, conflicting_extents, read_slice, unpack_at
 from gpu_extract._sections import macho_names
 from gpu_extract.exceptions import ExtractError
 from gpu_extract.plugins.amd_clang_bundle import CLANG_OFFLOAD_MAGIC, AmdClangBundleIngestPlugin
@@ -69,6 +69,13 @@ _FAT_MAGICS: frozenset[bytes] = frozenset(
 )
 
 _MACHO_MAGICS: frozenset[bytes] = _THIN_MACHO_MAGICS | _FAT_MAGICS
+
+# ``supported_magic_bytes`` is public and gets compared, printed and logged, so
+# it must not change from run to run. Iterating a frozenset of bytes orders it
+# by hash, and PYTHONHASHSEED randomises that per process, so the list was a
+# different permutation of the same six magics in every process. Sort it once
+# here instead.
+_MACHO_MAGICS_ORDERED: tuple[bytes, ...] = tuple(sorted(_MACHO_MAGICS))
 
 # The reversed magics are the ones whose fields are little-endian on disk.
 _LE_MACHO_MAGICS: frozenset[bytes] = frozenset({b"\xce\xfa\xed\xfe", b"\xcf\xfa\xed\xfe"})
@@ -111,6 +118,13 @@ _MAX_MACHO_BYTES = 2 * 1024 * 1024 * 1024
 # keeps a hostile header from dictating an iteration count.
 _MAX_LOAD_COMMANDS = 65536
 
+# nsects is a 32-bit field too, and every section record is now kept -- not
+# only the GPU-named ones, because those are what a GPU section's extent has to
+# be checked against. A 64 MiB load-command window holds over 800,000 records,
+# so the retained list needs a bound of its own. Real images carry a few
+# hundred sections.
+_MAX_SECTIONS_PER_IMAGE = 65536
+
 # ``struct fat_arch``: cputype, cpusubtype, offset, size, align -- five uint32.
 _FAT_ARCH_SIZE = 20
 _FAT_HEADER_SIZE = 8
@@ -125,7 +139,7 @@ class MachoHostIngestPlugin:
 
     name: str = "macho_host"
     supported_extensions: set[str] = {".dylib", ".bundle", ".so", ".o", ".metallib", ""}
-    supported_magic_bytes: list[bytes] = list(_MACHO_MAGICS)
+    supported_magic_bytes: list[bytes] = list(_MACHO_MAGICS_ORDERED)
 
     def __init__(self) -> None:
         self._fatbin = FatbinIngestPlugin()
@@ -162,8 +176,22 @@ class MachoHostIngestPlugin:
         budget = Budget(len(raw), what=f"Mach-O {source_path.name}")
 
         for sec_name, sec_offset, sec_size in sections:
-            sec_data = raw[sec_offset : sec_offset + sec_size]
-            if not sec_data:
+            # _gpu_sections has already checked this extent against the image
+            # it came from and dropped anything that did not fit. read_slice
+            # checks it once more against the bytes actually in hand: the size
+            # used for validation came from stat(), and a file rewritten
+            # between that call and this read can be shorter than it was. A
+            # raw slice would truncate to whatever survived and emit it as if
+            # it were the section.
+            try:
+                sec_data = read_slice(
+                    raw,
+                    sec_offset,
+                    sec_size,
+                    f"macho_host: {source_path.name} section {sec_name!r}",
+                )
+            except ExtractError as exc:
+                logger.warning("macho_host: {}; skipping the section", exc)
                 continue
             # One {} over .hex(), not four {:02x} over unpacked bytes: loguru
             # formats the message before any handler's catch= can intervene, so
@@ -278,6 +306,10 @@ class MachoHostIngestPlugin:
 
         *limit* is how many bytes belong to this image -- the whole file for a
         thin input, the slice length for one arch of a fat one.
+
+        Every section that comes back has been checked against that image, so
+        :meth:`detect` and :meth:`extract` see the same answer and neither can
+        be handed an extent the file does not contain.
         """
         fh.seek(offset)
         head = fh.read(32)
@@ -291,22 +323,40 @@ class MachoHostIngestPlugin:
         raw = fh.read(window)
 
         try:
-            sections = self._find_gpu_sections(raw)
+            sections = self._all_sections(raw)
         except ExtractError as exc:
             logger.warning("macho_host: {} has unreadable load commands: {}", path, exc)
             return []
+
+        # mach_header_64 is 32 bytes and mach_header 28; the load commands
+        # follow it and run for sizeofcmds bytes. Nothing before that point is
+        # section content, so that is where a section's file extent may first
+        # begin.
+        header_size = 32 if head[:4] in _MACHO_64_MAGICS else 28
+        sections = self._usable_sections(
+            sections,
+            image_size=limit,
+            body_start=header_size + sizeofcmds,
+            path=path,
+        )
         if offset == 0:
             return sections
         # Offsets inside a slice are relative to the slice, not the file.
         return [(name, offset + sec_off, sec_size) for name, sec_off, sec_size in sections]
 
-    def _find_gpu_sections(self, raw: bytes) -> list[tuple[str, int, int]]:
-        """Return ``[(section_name, offset, size), ...]`` for recognized
-        GPU sections in a Mach-O image.
+    def _all_sections(self, raw: bytes) -> list[tuple[str, int, int]]:
+        """Return ``[(section_name, offset, size), ...]`` for *every* section
+        record in a Mach-O image.
 
         Uses a direct struct walk so we don't need ``macholib`` on the
         fast path; the format is stable enough that the fixed-layout
         parser is reliable.
+
+        Every section is returned rather than only the GPU-named ones, because
+        :meth:`_usable_sections` has to know which bytes the rest of the image
+        already accounts for: a GPU section header declaring an extent that
+        reaches over its neighbour would otherwise emit the neighbour's
+        contents under the GPU section's name.
         """
         if len(raw) < 32 or raw[:4] not in _THIN_MACHO_MAGICS:
             return []
@@ -332,6 +382,13 @@ class MachoHostIngestPlugin:
             # LC_SEGMENT = 1, LC_SEGMENT_64 = 0x19.
             if cmd in (1, 0x19):
                 results.extend(self._walk_segment(raw, pos, is_lc_64=(cmd == 0x19), endian=e))
+                if len(results) > _MAX_SECTIONS_PER_IMAGE:
+                    logger.warning(
+                        "macho_host: image declares more than {} sections; reading no further",
+                        _MAX_SECTIONS_PER_IMAGE,
+                    )
+                    del results[_MAX_SECTIONS_PER_IMAGE:]
+                    break
             if cmdsize == 0:
                 break  # malformed
             pos += cmdsize
@@ -339,7 +396,7 @@ class MachoHostIngestPlugin:
 
     @staticmethod
     def _walk_segment(raw: bytes, lc_pos: int, *, is_lc_64: bool, endian: str) -> Iterator[tuple[str, int, int]]:
-        """Yield ``(sectname, offset, size)`` for GPU sections in one
+        """Yield ``(sectname, offset, size)`` for every section in one
         segment load command."""
         # Segment command layout (after cmd + cmdsize):
         #   segname[16] vmaddr vmsize fileoff filesize maxprot initprot nsects flags
@@ -386,8 +443,92 @@ class MachoHostIngestPlugin:
             # tuple indices do not depend on is_lc_64.
             size = fields[3]
             offset = fields[4]
-            if _is_gpu_section(sectname):
-                yield sectname, int(offset), int(size)
+            yield sectname, int(offset), int(size)
+
+    @staticmethod
+    def _usable_sections(
+        sections: list[tuple[str, int, int]],
+        *,
+        image_size: int,
+        body_start: int,
+        path: Path,
+    ) -> list[tuple[str, int, int]]:
+        """Return the GPU sections whose declared file extent this image can hold.
+
+        ``offset`` and ``size`` are two uint fields of a section record, which
+        is to say two numbers the input chose. Unchecked, they were read as a
+        slice of the file, and a slice is forgiving in exactly the wrong way: a
+        ``__compute`` section declaring ``[0, filesize)`` handed back the whole
+        host image -- header, load commands, CPU code and all -- as one blob
+        labelled Apple GPU machine code, and one declaring four gigabytes
+        handed back whatever followed the offset, truncated to the end of the
+        file, with nothing logged at any level. Both are fabrications: bytes
+        that are not the section's contents, emitted under its name.
+
+        Three things are required of an extent, each of them a property of the
+        format rather than an arbitrary size ceiling -- a legitimately large
+        section passes all three:
+
+        * it starts at or after the end of the load commands, because the
+          image's own header is not section content;
+        * it ends within the image (the whole file, or the fat slice this image
+          is);
+        * it does not overlap any other section of the same image, GPU-named or
+          not, so that no two records can be the source of the same bytes.
+
+        A section that fails is skipped with a warning rather than aborting the
+        walk, so one malformed record does not cost the sections around it.
+        Sections with no file bytes are passed over rather than reported: a
+        zero-length section is simply empty, and ``S_ZEROFILL`` (``__bss`` and
+        friends) declares a size with ``offset`` 0, which the first rule
+        already excludes.
+        """
+        spans: list[tuple[int, int, int]] = []
+        fits: list[bool] = []
+        for idx, (_name, sec_off, sec_size) in enumerate(sections):
+            ok = sec_size > 0 and body_start <= sec_off <= image_size and sec_size <= image_size - sec_off
+            fits.append(ok)
+            if ok:
+                spans.append((sec_off, sec_off + sec_size, idx))
+        conflicted = conflicting_extents(spans)
+
+        usable: list[tuple[str, int, int]] = []
+        for idx, (name, sec_off, sec_size) in enumerate(sections):
+            if not _is_gpu_section(name) or sec_size == 0:
+                continue
+            if sec_off < body_start:
+                logger.warning(
+                    "macho_host: {} puts section {!r} at offset {}, inside the image's own header and "
+                    "load commands (which end at {}); those bytes are not section content, so it is skipped",
+                    path,
+                    name,
+                    sec_off,
+                    body_start,
+                )
+                continue
+            if not fits[idx]:
+                logger.warning(
+                    "macho_host: {} declares section {!r} as [{}, {}) of a {}-byte image; the extent does "
+                    "not fit, so it is skipped rather than truncated",
+                    path,
+                    name,
+                    sec_off,
+                    sec_off + sec_size,
+                    image_size,
+                )
+                continue
+            if idx in conflicted:
+                logger.warning(
+                    "macho_host: {} section {!r} claims [{}, {}), which another section of the same image "
+                    "also claims; neither can be shown to own those bytes, so it is skipped",
+                    path,
+                    name,
+                    sec_off,
+                    sec_off + sec_size,
+                )
+                continue
+            usable.append((name, sec_off, sec_size))
+        return usable
 
     def _dispatch_section_payload(
         self,

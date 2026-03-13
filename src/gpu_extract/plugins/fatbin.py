@@ -11,12 +11,12 @@ per-entry headers plus payloads.
 
 from __future__ import annotations
 
-import struct
 from collections.abc import Iterator
 from pathlib import Path
 
 from loguru import logger
 
+from gpu_extract._safe import Budget, u16, u32, u64
 from gpu_extract.exceptions import ExtractError
 from gpu_extract.types import GPUCodeBlob
 
@@ -30,6 +30,24 @@ FATBIN_MAGIC = 0xBA55ED50
 FATBIN_KIND_PTX = 1
 FATBIN_KIND_ELF = 2  # cubin
 
+ELF_MAGIC = b"\x7fELF"
+
+# The smallest thing an ELF payload can be and still be one: a 32-bit ELF
+# header.  The check this replaces was ``len(payload) >= 4 and payload[:4] !=
+# ELF_MAGIC``, whose left half turned the validation *off* for anything shorter
+# than four bytes -- so a zero-byte payload was waved straight through to
+# ``GPUCodeBlob.from_bytes(b"")`` and came back with the sha256 of nothing.
+MIN_ELF_PAYLOAD_BYTES = 52
+
+# CUDA 12.x prepends a framing byte before the ELF magic; the prefix observed
+# is one byte, and nothing legitimate needs more than a handful.
+MAX_ELF_PREFIX_BYTES = 16
+
+# A fatbin is not something to load into memory on the strength of a four-byte
+# magic.  ``host_elf``, ``pe_host``, ``macho_host``, ``gsp`` and ``falcon``
+# already refuse rather than die; this one used to read whatever it was given.
+_MAX_FATBIN_BYTES = 2 * 1024 * 1024 * 1024
+
 
 class FatbinIngestPlugin:
     """Ingest plugin for NVIDIA ``.fatbin`` container files."""
@@ -42,8 +60,7 @@ class FatbinIngestPlugin:
         """Return ``True`` if *content_head* starts with the fatbin magic."""
         if len(content_head) < 4:
             return False
-        magic = struct.unpack_from("<I", content_head, 0)[0]
-        return bool(magic == FATBIN_MAGIC)
+        return bool(u32(content_head, 0, "<", "fatbin magic") == FATBIN_MAGIC)
 
     def extract(self, source_path: Path) -> Iterator[GPUCodeBlob]:
         """Parse the fatbin container and yield one blob per embedded cubin.
@@ -51,9 +68,20 @@ class FatbinIngestPlugin:
         PTX entries are skipped (they are text, not machine code).
         """
         try:
+            size = source_path.stat().st_size
+        except OSError as exc:
+            raise ExtractError(f"Failed to stat fatbin file {source_path}: {exc}") from exc
+        if size > _MAX_FATBIN_BYTES:
+            raise ExtractError(f"Fatbin {source_path} is {size} bytes, past the {_MAX_FATBIN_BYTES}-byte cap")
+
+        try:
             raw = source_path.read_bytes()
         except OSError as exc:
             raise ExtractError(f"Failed to read fatbin file {source_path}: {exc}") from exc
+        except MemoryError as exc:
+            # A sparse file is small on disk and enormous in memory. Letting
+            # MemoryError out ends the caller's whole directory sweep.
+            raise ExtractError(f"Fatbin {source_path} does not fit in memory") from exc
 
         yield from self.extract_from_bytes(
             raw,
@@ -73,13 +101,20 @@ class FatbinIngestPlugin:
 
         This is also called by :class:`HostElfIngestPlugin` when it finds
         embedded fatbin data inside a host ELF section.
+
+        Wired to :class:`~gpu_extract._safe.Budget`, which is what the rest of
+        the package already used and this parser did not: a 480 KiB file of
+        repeated 24-byte zero-payload entries yielded 20,000 blobs, every one
+        of them zero bytes with the sha256 of the empty string for a
+        ``blob_id``, and nothing anywhere counted them.
         """
         if len(data) < 16:
             logger.warning("Fatbin data too short ({} bytes)", len(data))
             return
 
-        # Parse the fatbin container header
-        magic, version, header_size = struct.unpack_from("<IHH", data, 0)
+        magic = u32(data, 0, "<", "fatbin magic")
+        version = u16(data, 4, "<", "fatbin version")
+        header_size = u16(data, 6, "<", "fatbin header size")
         if magic != FATBIN_MAGIC:
             logger.warning(
                 "Fatbin magic mismatch: expected 0x{:08X}, got 0x{:08X}",
@@ -88,11 +123,7 @@ class FatbinIngestPlugin:
             )
             return
 
-        # total_size occupies 8 bytes after the first 8 bytes of header
-        if len(data) >= 16:
-            total_size = struct.unpack_from("<Q", data, 8)[0]
-        else:
-            total_size = len(data)
+        total_size = u64(data, 8, "<", "fatbin total size")
 
         logger.debug(
             "Fatbin header: version={}, header_size={}, total_size={}",
@@ -101,11 +132,23 @@ class FatbinIngestPlugin:
             total_size,
         )
 
+        # A fatbin's entries are laid out nose to tail -- the walk advances by
+        # header + payload -- so no two payloads can name the same bytes, and
+        # a region ledger would never fire here.  What a crafted fatbin *can*
+        # do is describe one entry per few dozen bytes, so the bounds that
+        # bite are the entry count and the blob count.
+        budget = Budget(len(data), what=f"fatbin {source_path.name}")
+
         # Walk entries after the container header
         pos = header_size
         entry_index = 0
 
         while pos < len(data) and pos < header_size + total_size:
+            # Counted whether or not the entry is worth anything: a container
+            # that names tens of thousands of entries it will skip is not a
+            # real artifact, and the walk should not be free.
+            budget.step()
+
             # Work out the stride BEFORE deciding what to do with the entry. A
             # header_size of zero means the stride is zero, and a zero stride is
             # an infinite loop: a 40-byte file that parses as one valid entry
@@ -125,6 +168,7 @@ class FatbinIngestPlugin:
                 extraction_method=extraction_method,
             )
             if blob is not None:
+                budget.take(len(blob.raw_bytes))
                 entry_index += 1
                 yield blob
 
@@ -137,7 +181,7 @@ class FatbinIngestPlugin:
                 break
             pos = next_pos
 
-    def _entry_sizes(self, data: bytes, pos: int) -> tuple:
+    def _entry_sizes(self, data: bytes, pos: int) -> tuple[int, int]:
         """Return (entry_header_size, payload_size) for the entry at *pos*.
 
         Returns (0, 0) if the entry cannot be parsed.
@@ -153,8 +197,8 @@ class FatbinIngestPlugin:
         #   offset 16: u32 unknown2
         #   offset 20: u32 sm_version
         #   ... (rest of header up to header_size)
-        entry_header_size = struct.unpack_from("<I", data, pos + 4)[0]
-        payload_size = struct.unpack_from("<Q", data, pos + 8)[0]
+        entry_header_size = u32(data, pos + 4, "<", "fatbin entry header size")
+        payload_size = u64(data, pos + 8, "<", "fatbin entry payload size")
 
         if entry_header_size == 0:
             return (0, 0)
@@ -175,9 +219,9 @@ class FatbinIngestPlugin:
         if pos + 24 > len(data):
             return None
 
-        kind = struct.unpack_from("<H", data, pos)[0]
-        entry_header_size = struct.unpack_from("<I", data, pos + 4)[0]
-        payload_size = struct.unpack_from("<Q", data, pos + 8)[0]
+        kind = u16(data, pos, "<", f"fatbin entry {entry_index} kind")
+        entry_header_size = u32(data, pos + 4, "<", f"fatbin entry {entry_index} header size")
+        payload_size = u64(data, pos + 8, "<", f"fatbin entry {entry_index} payload size")
 
         # SM field moved between CUDA major versions. Two layouts seen
         # in the wild:
@@ -189,7 +233,7 @@ class FatbinIngestPlugin:
         sm_version = 0
         if entry_header_size >= 32 and pos + entry_header_size <= len(data):
             sm_field_off = 28 if entry_header_size >= 64 else 20
-            sm_version = struct.unpack_from("<I", data, pos + sm_field_off)[0]
+            sm_version = u32(data, pos + sm_field_off, "<", f"fatbin entry {entry_index} sm version")
 
         logger.debug(
             "Fatbin entry {}: kind={}, header_size={}, payload_size={}, sm={}",
@@ -206,6 +250,18 @@ class FatbinIngestPlugin:
 
         if kind != FATBIN_KIND_ELF:
             logger.debug("Skipping unknown fatbin entry kind {} at offset {}", kind, pos)
+            return None
+
+        # An ELF entry that declares no payload has nothing in it. The check
+        # below used to read ``len(payload) >= 4 and payload[:4] != ELF_MAGIC``,
+        # so a payload too short to hold the magic skipped validation entirely
+        # and was emitted as a blob of nothing.
+        if payload_size < MIN_ELF_PAYLOAD_BYTES:
+            logger.warning(
+                "Fatbin entry {} declares a {}-byte ELF payload, too small to be one; skipping",
+                entry_index,
+                payload_size,
+            )
             return None
 
         # Extract the cubin payload
@@ -227,8 +283,8 @@ class FatbinIngestPlugin:
         # ``0xa2`` framing byte before the ELF magic in every entry
         # (regardless of whether the entry is compressed); skip up to a
         # small leading prefix when locating the ELF header.
-        if len(payload) >= 4 and payload[:4] != b"\x7fELF":
-            elf_start = payload[:16].find(b"\x7fELF")
+        if payload[:4] != ELF_MAGIC:
+            elf_start = payload[:MAX_ELF_PREFIX_BYTES].find(ELF_MAGIC)
             if elf_start > 0:
                 logger.debug(
                     "Fatbin entry {} payload prefixed by {} byte(s) before ELF magic; skipping prefix",

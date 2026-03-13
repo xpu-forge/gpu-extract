@@ -31,8 +31,18 @@ classifiers = [
     "Development Status :: 3 - Alpha",
     "Intended Audience :: Developers",
     "Intended Audience :: Information Technology",
+    # The suite passes unmodified on all four, so all four are claimed. It was
+    # 3.11-3.12 for no reason but that nobody had run the others: there is no
+    # C extension here and nothing version-gated, and the two newer ones were
+    # green on the first try.
+    #
+    # The CI matrix in .github/workflows/ci.yml must list the same four. A
+    # version claimed here but not run there is a promise nothing checks --
+    # which is how 3.13 support would go quietly stale.
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Topic :: Security",
     "Topic :: Software Development :: Libraries :: Python Modules",
     "Topic :: System :: Hardware",

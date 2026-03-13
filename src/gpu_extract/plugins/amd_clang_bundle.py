@@ -58,6 +58,13 @@ ENTRY_FIXED_SIZE = 24  # offset + size + triple_size
 _AMD_ARCH_TOKENS = frozenset({"amdgcn", "r600"})
 
 
+# Refuse rather than die. A bare read_bytes() on a huge sparse file raises
+# MemoryError, which is not an ExtractError, so it escapes extract_blobs()
+# and ends the caller's directory sweep on the first bad file. The hardened
+# plugins here all cap before they read; these were the stragglers.
+_MAX_BUNDLE_BYTES = 2147483648
+
+
 class AmdClangBundleIngestPlugin:
     """Ingest plugin for ``__CLANG_OFFLOAD_BUNDLE__`` files."""
 
@@ -72,9 +79,20 @@ class AmdClangBundleIngestPlugin:
     def extract(self, source_path: Path) -> Iterator[GPUCodeBlob]:
         """Yield one :class:`GPUCodeBlob` per AMD GPU entry in the bundle."""
         try:
+            size = source_path.stat().st_size
+        except OSError as exc:
+            raise ExtractError(f"Cannot stat {source_path}: {exc}") from exc
+        if size > _MAX_BUNDLE_BYTES:
+            raise ExtractError(
+                f"clang offload bundle {source_path} is {size} bytes, past the {_MAX_BUNDLE_BYTES}-byte cap"
+            )
+
+        try:
             data = source_path.read_bytes()
         except OSError as exc:
             raise ExtractError(f"Failed to read clang offload bundle {source_path}: {exc}") from exc
+        except MemoryError as exc:
+            raise ExtractError(f"clang offload bundle {source_path} is too large to read") from exc
 
         yield from self._parse(data, source_path)
 

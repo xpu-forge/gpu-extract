@@ -43,27 +43,14 @@ from gpu_extract.plugins.ze_binary import ZeBinaryIngestPlugin, _arch_from_gmd_i
 FIXTURES = Path(__file__).resolve().parents[1] / "fixtures"
 
 
-# A real ROCm-built HIP host binary, carrying .hip_fatbin + .hipFatBinSegment
-# with the section names 23 KB into the file.  Outside the repository, so the
-# tests that use it skip when it is not there.
-def _real_hip_host_elf() -> "Path | None":
-    """A real ROCm host binary, if the runner points us at one.
-
-    Set ``GPU_EXTRACT_CORPUS`` to a directory containing ``hip_fat_binary``.
-    The synthetic equivalent below always runs, so the regression is covered
-    either way.
-    """
-
-    import os
-
-    raw = os.environ.get("GPU_EXTRACT_CORPUS")
-    if not raw:
-        return None
-    candidate = Path(raw) / "hip_fat_binary"
-    return candidate if candidate.is_file() else None
-
-
-REAL_HIP_HOST_ELF = _real_hip_host_elf()
+#: A real ROCm-built HIP host binary: an x86-64 ELF carrying ``.hip_fatbin``
+#: and ``.hipFatBinSegment``, with the section names 23 KB into the file.
+#:
+#: This lived outside the repository, so the test below skipped in CI -- and it
+#: is the regression test for the defect that started all of this, a genuine
+#: ROCm binary that no plugin detected. It is 26 KB, well inside the 500 KB
+#: pre-commit ceiling, and is now committed.
+REAL_HIP_HOST_ELF = FIXTURES / "host_elf" / "hip_fat_binary"
 
 
 # ---------------------------------------------------------------------------
@@ -277,20 +264,40 @@ class TestAmdHostElfDetection:
         assert b".hip_fatbin" not in head, "the section name must be out of reach of a head scan"
         assert AmdOffloadIngestPlugin().detect(path, head) is True
 
-    @pytest.mark.skipif(REAL_HIP_HOST_ELF is None, reason="set GPU_EXTRACT_CORPUS to a dir holding hip_fat_binary")
     def test_detects_the_real_rocm_hip_host_binary(self) -> None:
         """The regression: a genuine ROCm x86-64 host ELF was detected by none
-        of the eighteen plugins, while ``extract`` on the same file worked."""
+        of the eighteen plugins, while ``extract`` on the same file worked.
+
+        This used to skip unless the runner had been pointed at an out-of-tree
+        corpus, which meant it never ran in CI -- the one test of the defect
+        this whole detection path exists for.
+
+        The detection is what this class is about, and it is what is asserted
+        here. Which plugin then *owns* the payload is a separate question,
+        settled in ``test_the_real_binary_yields_its_code_objects`` below.
+        """
         plugin = AmdOffloadIngestPlugin()
         head = head_of(REAL_HIP_HOST_ELF)
-        assert b".hip_fatbin" not in head
+        assert b".hip_fatbin" not in head, "the section name must be out of reach of a head scan"
         assert plugin.detect(REAL_HIP_HOST_ELF, head) is True
 
-        blobs = list(plugin.extract(REAL_HIP_HOST_ELF))
+    def test_the_real_binary_yields_its_code_objects(self) -> None:
+        """Detection without extraction is worth nothing, so assert the bytes.
+
+        The ``.hip_fatbin`` here holds a clang offload bundle, which ``host_elf``
+        unpacks; ``amd_offload`` recognises the section and hands the bundle on
+        rather than parsing it a second time. Going through the public API
+        keeps this test on the guarantee -- the code objects come out, with
+        their targets -- rather than on which plugin currently does the work.
+        """
+        import gpu_extract
+
+        blobs = [b for b in gpu_extract.extract_blobs(REAL_HIP_HOST_ELF) if b.vendor == "amd"]
         assert [b.target_arch for b in blobs] == ["gfx1100", "gfx900"]
-        assert all(b.vendor == "amd" for b in blobs)
         assert all(b.container_format == "amdgpu_co" for b in blobs)
-        assert all(b.extraction_method == "amd_offload" for b in blobs)
+        # No blob may be produced twice by two extractors that both claim the
+        # file; that duplication is what the hand-off above exists to prevent.
+        assert len({b.blob_id for b in blobs}) == len(blobs)
 
     def test_still_rejects_a_plain_host_elf(self, tmp_path: Path) -> None:
         path = tmp_path / "plain"
@@ -506,6 +513,44 @@ class TestNvgiDetection:
         assert {b.extraction_method for b in blobs} == {"nvgi_vbios"}
         assert {b.container_metadata["extraction_variant"] for b in blobs} == {"vbios_image", "pci_oprom"}
         assert all(b.vendor == "nvidia" for b in blobs)
+
+    # The magic is four ASCII letters. Any file whose first four characters
+    # happen to be those was claimed and returned whole as a VBIOS, so the
+    # header needs a second field to corroborate it. These are the cases that
+    # a magic-only detector cannot decline.
+
+    @pytest.mark.parametrize(
+        ("what", "body"),
+        [
+            ("a sentence that starts with the word", b"NVGI is the Ampere+ VBIOS container format.\n" * 40),
+            ("a log line", b"NVGI: parse failed at 0x1234\n" * 60),
+            ("a header with no vendor id and a table pointing nowhere", b"NVGI" + b"\xff" * 4092),
+            ("a header whose table offset is inside its own header", b"NVGI" + bytes([4]) + b"\x00" * 4091),
+        ],
+    )
+    def test_four_letters_are_not_enough(self, tmp_path: Path, what: str, body: bytes) -> None:
+        path = tmp_path / "maybe.rom"
+        path.write_bytes(body)
+        assert NvgiVbiosIngestPlugin().detect(path, head_of(path)) is False, what
+
+    def test_nothing_reaches_the_public_api_from_a_file_that_merely_says_nvgi(self, tmp_path: Path) -> None:
+        """The end-to-end statement: no ``nvgi`` blob out of a text file."""
+        import gpu_extract
+
+        path = tmp_path / "notes.rom"
+        path.write_bytes(b"NVGI is the Ampere+ VBIOS container format.\n" * 40)
+        assert [b for b in gpu_extract.extract_blobs(path) if b.container_format == "nvgi"] == []
+
+    def test_a_real_header_is_still_claimed(self, tmp_path: Path) -> None:
+        """The companion the four tests above need.
+
+        Tightening detection until nothing is claimed would satisfy them all.
+        This is the case that must keep working, asserted on the same builder.
+        """
+        path = tmp_path / "a100.rom"
+        path.write_bytes(build_dumped_vbios(nvgi_offset=0))
+        assert NvgiVbiosIngestPlugin().detect(path, head_of(path)) is True
+        assert [b for b in NvgiVbiosIngestPlugin().extract(path) if b.container_format == "nvgi"]
 
 
 # ---------------------------------------------------------------------------

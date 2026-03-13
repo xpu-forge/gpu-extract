@@ -29,14 +29,16 @@ from __future__ import annotations
 import struct
 from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 
 from loguru import logger
 
 from gpu_extract import _elf
-from gpu_extract._safe import Budget, u16
+from gpu_extract._safe import Budget, conflicting_extents, read_slice, u16, u64
 from gpu_extract._sections import elf_names
 from gpu_extract.exceptions import ExtractError
 from gpu_extract.plugins.amd_clang_bundle import CLANG_OFFLOAD_MAGIC, AmdClangBundleIngestPlugin
+from gpu_extract.plugins.amd_offload import describe_code_object
 from gpu_extract.plugins.fatbin import FATBIN_MAGIC, FatbinIngestPlugin
 from gpu_extract.types import GPUCodeBlob
 
@@ -50,6 +52,23 @@ ELFCLASS32 = 1
 ELFCLASS64 = 2
 ELFDATA2LSB = 1
 ELFDATA2MSB = 2
+
+# The fixed part of the ELF header, by class. Nothing below it is section
+# content: it is the image's own description of itself.
+_EHDR_SIZE = {ELFCLASS64: 64, ELFCLASS32: 52}
+
+# A section of this type declares a size but occupies no bytes in the file
+# (.bss and, in a cubin, every .nv.shared.*). Its sh_offset is a placeholder,
+# so it is neither checked against the file's length nor entered in the extent
+# ledger -- real object files can declare a NOBITS extent running past
+# their own end and still be correct.
+SHT_NOBITS = 8
+
+# Why an extent cannot be trusted. Named rather than boolean so the warning
+# says which of the three rules the record broke.
+_FAULT_NOBITS = "nobits"
+_FAULT_STRUCTURAL = "structural"
+_FAULT_OVERRUN = "overrun"
 
 
 # Section names known to contain embedded GPU code, matched as prefixes so a
@@ -74,6 +93,141 @@ def _is_gpu_section(name: str) -> bool:
     return any(name.startswith(prefix) for prefix in GPU_SECTION_PREFIXES)
 
 
+def _usable_gpu_sections(
+    path: Path,
+    hdr: dict[str, Any],
+    sections: list[dict[str, Any]],
+    file_size: int,
+) -> list[tuple[str, int, int]]:
+    """Return the GPU sections whose declared file extent this ELF can hold.
+
+    ``sh_offset`` and ``sh_size`` are two fields of a section header, which is
+    to say two numbers the input chose.  Read as a slice they were forgiving in
+    exactly the wrong way: ``raw[max(0, off) : max(0, off) + max(0, size)]``
+    clamps, so a ``.nv_fatbin`` declaring ``[0, 4 GiB)`` came back as whatever
+    followed the offset, and one declaring the whole image came back with the
+    ELF header, the section table and a neighbouring ``.rodata`` in it -- bytes
+    that are not the section's content, handed to the fatbin parser under the
+    section's name, with nothing logged at any level.  The same defect was
+    proven in :mod:`gpu_extract.plugins.macho_host` and
+    :mod:`gpu_extract.plugins.pe_host`; this is the third sibling, and the
+    three now apply one rule.
+
+    Three things are required of an extent, each a property of the format
+    rather than an arbitrary size ceiling -- a legitimately large section
+    passes all three:
+
+    * it starts at or after the end of the ELF header, and does not run into
+      the section header table.  Those are the image's own structural
+      metadata, not section content.  (ELF differs from its two siblings here:
+      a linker puts the section table at the *end* of the file, so the
+      structural region is not a single prefix.)
+    * it ends within the file;
+    * it does not overlap another section's extent, GPU-named or not, so that
+      no two records can be the source of the same bytes.
+
+    A record that fails is skipped with a warning naming the offending extents
+    rather than clamped: a clamp to EOF still returns bytes belonging to a
+    different section under the wrong name, which is the fabrication being
+    fixed.  Skipping one record does not cost the sections around it.
+
+    Called by both ``detect()`` and ``extract()``, so the two cannot disagree
+    about which sections a file has.
+    """
+    hdr_end = _EHDR_SIZE.get(hdr.get("ei_class", ELFCLASS64), 52)
+    table_start = hdr.get("e_shoff", 0)
+    table_end = table_start + len(sections) * hdr.get("e_shentsize", 0)
+
+    # One expression per rule, consulted once. Testing a rule again where the
+    # warning is emitted would mean the rule could be deleted from the ledger
+    # and the second copy would keep the tests green -- which is how a check
+    # ends up enforced in one half of a plugin and not the other.
+    faults = [_extent_fault(sec, hdr_end, table_start, table_end, file_size) for sec in sections]
+    spans = [
+        (sec["sh_offset"], sec["sh_offset"] + sec["sh_size"], idx)
+        for idx, sec in enumerate(sections)
+        if faults[idx] is None and sec["sh_size"] > 0
+    ]
+    conflicted = conflicting_extents(spans)
+
+    usable: list[tuple[str, int, int]] = []
+    for idx, sec in enumerate(sections):
+        name, offset, size = sec["name"], sec["sh_offset"], sec["sh_size"]
+        if not _is_gpu_section(name) or size == 0:
+            continue
+        fault = faults[idx]
+        if fault == _FAULT_NOBITS:
+            logger.warning(
+                "host_elf: {} declares section {!r} as SHT_NOBITS, which occupies no bytes in the file; "
+                "there is nothing to extract from it",
+                path,
+                name,
+            )
+            continue
+        if fault == _FAULT_STRUCTURAL:
+            logger.warning(
+                "host_elf: {} puts section {!r} at [{}, {}), overlapping the image's own ELF header "
+                "([0, {})) or section header table ([{}, {})); those bytes are not section content, "
+                "so it is skipped",
+                path,
+                name,
+                offset,
+                offset + size,
+                hdr_end,
+                table_start,
+                table_end,
+            )
+            continue
+        if fault == _FAULT_OVERRUN:
+            logger.warning(
+                "host_elf: {} declares section {!r} as [{}, {}) of a {}-byte file; the extent does not "
+                "fit, so it is skipped rather than truncated",
+                path,
+                name,
+                offset,
+                offset + size,
+                file_size,
+            )
+            continue
+        if idx in conflicted:
+            logger.warning(
+                "host_elf: {} section {!r} claims [{}, {}), which another section of the same image "
+                "also claims; neither can be shown to own those bytes, so it is skipped",
+                path,
+                name,
+                offset,
+                offset + size,
+            )
+            continue
+        usable.append((name, offset, size))
+    return usable
+
+
+def _extent_fault(
+    sec: dict[str, Any],
+    hdr_end: int,
+    table_start: int,
+    table_end: int,
+    file_size: int,
+) -> str | None:
+    """Name what is wrong with one section's declared file extent, or ``None``.
+
+    The two structural rules and the end-of-file rule, each stated once.  The
+    overlap rule is the caller's, because it is a property of the set rather
+    than of any one record.
+    """
+    offset, size = sec["sh_offset"], sec["sh_size"]
+    if size == 0:
+        return None
+    if sec["sh_type"] == SHT_NOBITS:
+        return _FAULT_NOBITS
+    if offset < hdr_end or (offset < table_end and table_start < offset + size):
+        return _FAULT_STRUCTURAL
+    if offset > file_size or size > file_size - offset:
+        return _FAULT_OVERRUN
+    return None
+
+
 # Refuse rather than die. A host ELF this large is not something to load into
 # memory on the strength of a four-byte magic.
 _MAX_HOST_ELF_BYTES = 2 * 1024 * 1024 * 1024
@@ -95,6 +249,53 @@ def _restamp(blob: GPUCodeBlob, delegate: str) -> GPUCodeBlob:
     blob.extraction_method = _PLUGIN_NAME
     blob.container_metadata = dict(blob.container_metadata)
     blob.container_metadata["extraction_variant"] = delegate
+    return blob
+
+
+def _enrich_amd_code_object(blob: GPUCodeBlob, *, section_name: str, section_offset: int) -> GPUCodeBlob:
+    """Add what the AMD code-object reader knows to a blob carved from a bundle.
+
+    A ``.hip_fatbin`` inside a host ELF was being carved twice: here, through
+    the bundle's own directory of (offset, size, triple), and again by
+    :mod:`gpu_extract.plugins.amd_offload` scanning the same section for ELF
+    magic.  Same bytes, same ``blob_id``, *disjoint* metadata -- six keys one
+    way, five the other -- so anything deduplicating by ``blob_id`` kept one
+    copy and threw the other's provenance away.
+
+    The bundle directory is the better carve (exact extents and an
+    authoritative triple, rather than a magic search and an inferred length),
+    so ``amd_offload`` stands down for a bundle-carrying section and this path
+    picks up what only it knew: ``e_flags``, the decoded HSA note, the kernel
+    symbols, and the section the object came out of.  The surviving blob is
+    strictly richer than either copy that preceded it.
+
+    The HSA note also outranks the bundle triple for ``target_arch`` when the
+    two disagree: the note is written inside the object, the triple beside it.
+    """
+    if blob.vendor != "amd" or not blob.raw_bytes:
+        return blob
+
+    gfx_target, metadata = describe_code_object(blob.raw_bytes, f"{blob.source_artifact.name}:{section_name}")
+    merged = dict(metadata)
+    # Bundle provenance wins any name collision: it describes the carve, and
+    # the carve is what this path did.
+    merged.update(blob.container_metadata)
+    merged["host_section"] = section_name
+    bundle_offset = blob.container_metadata.get("clang_bundle_offset")
+    if isinstance(bundle_offset, int):
+        merged["embedded_offset"] = section_offset + bundle_offset
+    blob.container_metadata = merged
+
+    # ``target_id`` is set only when the object's own HSA note named a target.
+    if "target_id" in metadata and gfx_target.startswith("gfx"):
+        if blob.target_arch != gfx_target:
+            logger.debug(
+                "host_elf: {} bundle triple says {!r}, the object's HSA note says {!r}; using the note",
+                blob.source_artifact.name,
+                blob.target_arch,
+                gfx_target,
+            )
+        blob.target_arch = gfx_target
     return blob
 
 
@@ -167,7 +368,22 @@ class HostElfIngestPlugin:
                 sec_offset,
                 sec_size,
             )
-            sec_data = raw[sec_offset : sec_offset + sec_size]
+            # _gpu_sections has already checked this extent against the file's
+            # length and dropped anything that did not fit. read_slice checks
+            # it again against the bytes actually in hand: the length used for
+            # validation came from stat(), and a file rewritten between that
+            # call and this read can be shorter than it was. A raw slice would
+            # quietly hand back whatever survived and emit it as the section.
+            try:
+                sec_data = read_slice(
+                    raw,
+                    sec_offset,
+                    sec_size,
+                    f"host_elf: {source_path.name} section {sec_name!r}",
+                )
+            except ExtractError as exc:
+                logger.warning("host_elf: {}; skipping the section", exc)
+                continue
 
             # The section may contain one or more fatbin containers
             for blob in self._dispatch_section_payload(
@@ -209,7 +425,7 @@ class HostElfIngestPlugin:
 
         try:
             with path.open("rb") as fh:
-                _hdr, sections = _elf.read_sections_from_file(fh, size)
+                hdr, sections = _elf.read_sections_from_file(fh, size)
         except ExtractError as exc:
             # A malformed section table is an internal failure, not a
             # negative match; say so rather than reporting "no GPU code".
@@ -219,11 +435,7 @@ class HostElfIngestPlugin:
             logger.warning("host_elf: read failed for {}: {}", path, exc)
             return []
 
-        return [
-            (sec["name"], sec["sh_offset"], sec["sh_size"])
-            for sec in sections
-            if _is_gpu_section(sec["name"]) and sec["sh_size"] > 0
-        ]
+        return _usable_gpu_sections(path, hdr, sections, size)
 
     def _dispatch_section_payload(
         self,
@@ -254,7 +466,11 @@ class HostElfIngestPlugin:
                 source_path=source_path,
                 extraction_prefix=[source_path.name, section_name],
             ):
-                yield _restamp(blob, "amd_clang_bundle")
+                yield _enrich_amd_code_object(
+                    _restamp(blob, "amd_clang_bundle"),
+                    section_name=section_name,
+                    section_offset=bundle_off,
+                )
 
     def _extract_fatbins_from_section(
         self,
@@ -286,8 +502,8 @@ class HostElfIngestPlugin:
 
             # Try to determine fatbin size from the header
             if magic_pos + 16 <= len(sec_data):
-                fatbin_total = struct.unpack_from("<Q", sec_data, magic_pos + 8)[0]
-                fatbin_header_size = struct.unpack_from("<H", sec_data, magic_pos + 6)[0]
+                fatbin_total = u64(sec_data, magic_pos + 8, "<", "embedded fatbin total size")
+                fatbin_header_size = u16(sec_data, magic_pos + 6, "<", "embedded fatbin header size")
                 fatbin_end = magic_pos + fatbin_header_size + fatbin_total
 
                 # Clamp to section bounds

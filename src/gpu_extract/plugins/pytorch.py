@@ -82,6 +82,12 @@ _MAX_PICKLE_OPS = 1_000_000
 
 _ZIP_MAGIC = b"PK\x03\x04"
 
+#: First byte of a pickle stream. 0x80 is PROTO (protocol 2 and up);
+#: the rest are the opcodes a protocol-0/1 stream can legally open with.
+_PICKLE_OPENERS: frozenset[bytes] = frozenset(
+    {b"\x80", b"(", b"]", b"}", b"c", b"\x8a", b"K", b"M", b"J", b"S", b"V", b"X"}
+)
+
 # A checkpoint's pickle stream is metadata, not weights: real ones are
 # kilobytes. Anything past this is not read -- a 4 MiB archive whose data.pkl
 # expands to 4 GiB otherwise cost 4.1 GB of RSS and escaped as MemoryError.
@@ -117,10 +123,12 @@ class PyTorchIngestPlugin:
         if source_path.suffix.lower() not in self.supported_extensions:
             return False
         if not content_head.startswith(_ZIP_MAGIC):
-            # Pre-1.6 bare-pickle format. We still claim it (extension
-            # matches and no other plugin will), but extract() degrades
-            # gracefully without parsing.
-            return True
+            # Pre-1.6 bare-pickle format. There is no magic, but a pickle
+            # stream starts with the protocol-2+ PROTO opcode (0x80) or one of
+            # the protocol-0/1 opcodes -- claiming the file on its extension
+            # alone meant any *.pt was reported as a checkpoint regardless of
+            # content.
+            return bool(content_head) and content_head[:1] in _PICKLE_OPENERS
         # Modern ZIP-based format. Cheap sanity check: the ZIP must
         # have at least one entry whose name ends with /data.pkl.
         # We can do a stricter check inside extract(); detect()

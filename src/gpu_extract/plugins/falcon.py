@@ -192,6 +192,63 @@ def _parse_hs_container(data: bytes) -> dict:
     }
 
 
+#: Container magics that are definitively not Falcon firmware. A raw Falcon
+#: image has no header of its own, so the only way to keep the filename
+#: patterns below from claiming arbitrary files is to rule out what the bytes
+#: obviously are.
+_NOT_FIRMWARE_MAGICS: tuple[bytes, ...] = (
+    b"\x7fELF",
+    b"MZ",
+    b"\x89PNG",
+    b"\x1f\x8b",  # gzip
+    b"PK\x03\x04",  # zip / docx / jar
+    b"%PDF",
+    b"\xff\xd8\xff",  # jpeg
+    b"GIF8",
+    b"\xca\xfe\xba\xbe",  # Mach-O fat / Java class
+    b"\xcf\xfa\xed\xfe",  # Mach-O 64
+    b"BZh",
+    b"\xfd7zXZ",  # xz
+    b"OggS",
+    b"RIFF",
+    b"SQLite",
+)
+
+
+def _looks_like_firmware(data: bytes) -> bool:
+    """Reject bytes that are obviously not compiled microcontroller code.
+
+    Falcon firmware carries no magic, so the filename patterns below are the
+    only positive signal there is. That is far too weak on its own: it made
+    this plugin claim a PNG, a CSV, a JSON config, a Markdown file and four
+    kilobytes of zeros, and report each of them as ``fuc5`` firmware through
+    the public API. A filename is a hint, not evidence.
+
+    This does not attempt to prove the bytes *are* Falcon code -- nothing can,
+    short of disassembling them. It rules out the things they demonstrably are
+    not, which is enough to stop the fabrication.
+    """
+
+    if not data:
+        return False
+    if data.startswith(_NOT_FIRMWARE_MAGICS):
+        return False
+
+    window = data[:4096]
+
+    # Compiled code is not text. JSON, CSV, Markdown and logs all are.
+    printable = sum(1 for b in window if 0x20 <= b < 0x7F or b in (0x09, 0x0A, 0x0D))
+    if printable / len(window) > 0.90:
+        return False
+
+    # Nor is it a single repeated byte. All-zero padding and 0xFF-erased flash
+    # both land here.
+    if len(set(window)) < 16:
+        return False
+
+    return True
+
+
 class FalconIngestPlugin:
     """Ingest plugin for NVIDIA Falcon firmware blobs.
 
@@ -209,9 +266,12 @@ class FalconIngestPlugin:
     supported_magic_bytes: list[bytes] = []
 
     def detect(self, source_path: Path, content_head: bytes) -> bool:
+        # A dedicated Falcon extension is unambiguous -- nothing else is named
+        # .fuc -- but the bytes still have to be plausible, so a mislabelled
+        # file is declined rather than reported as firmware.
         suffix = source_path.suffix.lower()
         if suffix in _FALCON_EXTENSIONS:
-            return True
+            return _looks_like_firmware(content_head)
         # Content sniff: reject ELF (0x7f 'E' 'L' 'F'). R535+ ships GSP
         # firmware as a RISC-V relocatable ELF named ``gsp_<chip>.bin``
         # / ``gsp-<ver>.bin``; without this guard the filename pattern
@@ -219,11 +279,13 @@ class FalconIngestPlugin:
         # disassembler would try Falcon:LE:32:fuc5 on RISC-V bytes.
         if content_head[:4] == b"\x7fELF":
             return False
-        # Conservative filename-pattern match. Only fires on the
-        # canonical NVIDIA-firmware names; a random ``.bin`` won't
-        # trigger this.
+        # The filename patterns below match NVIDIA's firmware naming, but a
+        # name proves nothing on its own: anything called pmu_*.png or
+        # acr-*.csv matched too. Require the content to be plausible as well.
         name = source_path.name.lower()
-        return any(pat.search(name) for pat in _FALCON_FILENAME_PATTERNS)
+        if not any(pat.search(name) for pat in _FALCON_FILENAME_PATTERNS):
+            return False
+        return _looks_like_firmware(content_head)
 
     def extract(self, source_path: Path) -> Iterator[GPUCodeBlob]:
         # Checked from the directory entry, before the read: the point of the

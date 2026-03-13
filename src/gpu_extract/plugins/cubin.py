@@ -20,6 +20,7 @@ from typing import Any
 from loguru import logger
 
 from gpu_extract import _elf
+from gpu_extract._safe import read_slice, u16, u32
 from gpu_extract.exceptions import ExtractError
 from gpu_extract.types import GPUCodeBlob
 
@@ -28,6 +29,14 @@ from gpu_extract.types import GPUCodeBlob
 # ---------------------------------------------------------------------------
 
 EM_CUDA = 190
+
+# A cubin is not something to load into memory on the strength of a four-byte
+# magic and an e_machine.  ``host_elf``, ``pe_host``, ``macho_host``, ``gsp``
+# and ``falcon`` all refuse rather than die; this plugin used to call
+# ``read_bytes()`` bare, so a 3 GiB sparse EM_CUDA file raised ``MemoryError``
+# -- which is not an ``ExtractError``, so it escaped ``extract_blobs()`` and
+# ended the caller's directory sweep on the first bad file.
+_MAX_CUBIN_BYTES = 2 * 1024 * 1024 * 1024
 
 # ELF identification constants
 ELFCLASS32 = 1
@@ -55,6 +64,19 @@ EIATTR_EXIT_INSTR_OFFSETS = 0x1C04
 EIATTR_SHARED_MEMORY_SIZE = 0x0804  # not officially documented, varies
 
 
+def _section_bytes(data: bytes, sec: dict[str, Any]) -> bytes:
+    """Return a section's contents, clamped to what *data* actually holds.
+
+    ``sh_offset`` and ``sh_size`` come out of the file being parsed, so the
+    product can name any range at all.  Slicing clamps rather than raising,
+    which is what a truncated-but-readable object file deserves; the point of
+    saying so here is that every caller gets the same clamp.
+    """
+    offset = max(0, sec["sh_offset"])
+    size = max(0, sec["sh_size"])
+    return data[offset : offset + size]
+
+
 class CubinIngestPlugin:
     """Ingest plugin for standalone ``.cubin`` files (CUDA ELF binaries)."""
 
@@ -72,16 +94,27 @@ class CubinIngestPlugin:
         # e_machine is at offset 18 in the ELF header (always 2 bytes)
         # Determine endianness from EI_DATA (byte 5)
         ei_data = content_head[5]
-        fmt = "<H" if ei_data == ELFDATA2LSB else ">H"
-        e_machine = struct.unpack_from(fmt, content_head, 18)[0]
-        return bool(e_machine == EM_CUDA)
+        endian = "<" if ei_data == ELFDATA2LSB else ">"
+        return bool(u16(content_head, 18, endian, "cubin e_machine") == EM_CUDA)
 
     def extract(self, source_path: Path) -> Iterator[GPUCodeBlob]:
         """Read a cubin file and yield a single :class:`GPUCodeBlob`."""
         try:
+            size = source_path.stat().st_size
+        except OSError as exc:
+            raise ExtractError(f"Failed to stat cubin file {source_path}: {exc}") from exc
+        if size > _MAX_CUBIN_BYTES:
+            raise ExtractError(f"Cubin {source_path} is {size} bytes, past the {_MAX_CUBIN_BYTES}-byte cap")
+
+        try:
             raw = source_path.read_bytes()
         except OSError as exc:
             raise ExtractError(f"Failed to read cubin file {source_path}: {exc}") from exc
+        except MemoryError as exc:
+            # A sparse file is a few kilobytes on disk and gigabytes in memory.
+            # MemoryError is not an ExtractError, so letting it out ends the
+            # caller's whole sweep rather than skipping one bad file.
+            raise ExtractError(f"Cubin {source_path} does not fit in memory") from exc
 
         if len(raw) < 20:
             raise ExtractError(f"File too small to be a valid cubin: {source_path}")
@@ -135,16 +168,12 @@ class CubinIngestPlugin:
         cubins and returns nonsensical ``sm_2`` / ``sm_10`` labels.
         """
         ei_class, endian, _ = _elf.elf_params(data)
-        if ei_class == ELFCLASS64:
-            # 64-bit ELF: e_flags at offset 48
-            if len(data) < 52:
-                return 0, ""
-            flags = struct.unpack_from(f"{endian}I", data, 48)[0]
-        else:
-            # 32-bit ELF: e_flags at offset 36
-            if len(data) < 40:
-                return 0, ""
-            flags = struct.unpack_from(f"{endian}I", data, 36)[0]
+        # e_flags sits at 48 in a 64-bit header and 36 in a 32-bit one.
+        offset = 48 if ei_class == ELFCLASS64 else 36
+        try:
+            flags = u32(data, offset, endian, "cubin e_flags")
+        except ExtractError:
+            return 0, ""
 
         low_byte = flags & 0xFF
         # Blackwell-era format marker is exactly 0x02 (base) or 0x0a
@@ -174,31 +203,27 @@ class CubinIngestPlugin:
         Returns a dict of parsed attributes.
         """
         info: dict[str, Any] = {}
-        sec_data = data[sec["sh_offset"] : sec["sh_offset"] + sec["sh_size"]]
+        sec_data = _section_bytes(data, sec)
         pos = 0
 
         while pos + 4 <= len(sec_data):
-            attr_id = struct.unpack_from(f"{endian}H", sec_data, pos)[0]
-            attr_sz = struct.unpack_from(f"{endian}H", sec_data, pos + 2)[0]
+            attr_id = u16(sec_data, pos, endian, ".nv.info attribute id")
+            attr_sz = u16(sec_data, pos + 2, endian, ".nv.info attribute size")
             pos += 4
 
             if pos + attr_sz > len(sec_data):
                 break
 
-            payload = sec_data[pos : pos + attr_sz]
+            payload = read_slice(sec_data, pos, attr_sz, ".nv.info attribute payload")
 
             if attr_id == EIATTR_REGCOUNT and attr_sz >= 4:
-                regcount = struct.unpack_from(f"{endian}I", payload, 0)[0]
-                info["register_count"] = regcount
+                info["register_count"] = u32(payload, 0, endian, "EIATTR_REGCOUNT")
             elif attr_id == EIATTR_MAXREG_COUNT and attr_sz >= 4:
-                maxreg = struct.unpack_from(f"{endian}I", payload, 0)[0]
-                info["max_register_count"] = maxreg
+                info["max_register_count"] = u32(payload, 0, endian, "EIATTR_MAXREG_COUNT")
             elif attr_id == EIATTR_CBANK_PARAM_SIZE and attr_sz >= 4:
-                param_size = struct.unpack_from(f"{endian}I", payload, 0)[0]
-                info["param_cbank_size"] = param_size
+                info["param_cbank_size"] = u32(payload, 0, endian, "EIATTR_CBANK_PARAM_SIZE")
             elif attr_id == EIATTR_MAX_STACK_SIZE and attr_sz >= 4:
-                stack = struct.unpack_from(f"{endian}I", payload, 0)[0]
-                info["max_stack_size"] = stack
+                info["max_stack_size"] = u32(payload, 0, endian, "EIATTR_MAX_STACK_SIZE")
 
             # Advance past payload, aligned to 4 bytes
             pos += (attr_sz + 3) & ~3

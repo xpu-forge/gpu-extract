@@ -23,11 +23,14 @@ import struct
 import zipfile
 from pathlib import Path
 
+import pytest
+
 from gpu_extract.plugins.onnx import OnnxIngestPlugin
 from gpu_extract.plugins.pytorch import PyTorchIngestPlugin
 from gpu_extract.plugins.safetensors import SafetensorsIngestPlugin
 from gpu_extract.plugins.tensorrt import TensorRTIngestPlugin
 from gpu_extract.plugins.tflite import TfliteIngestPlugin
+from tests.conftest import logs_from
 
 # ---------------------------------------------------------------------------
 # Helpers — build minimal valid fixtures so the tests don't depend on
@@ -95,29 +98,44 @@ def test_safetensors_reject_random_bytes(tmp_path: Path) -> None:
 def test_safetensors_extract_yields_zero_blobs(tmp_path: Path) -> None:
     """safetensors files have no GPU code — extract yields zero blobs.
 
-    The plugin still parses the header and logs the framework /
-    tensor count, but that information is not currently returned to
-    the caller in any form.
+    ``blobs == []`` on its own proves nothing here: this plugin constructs no
+    blobs on any path, so the assertion holds whether or not the header was
+    read. The parse is only observable in what it logged, so that is asserted
+    too -- deleting the header parse fails this test.
     """
     p = _make_safetensors(tmp_path / "model.safetensors", tensor_count=3)
-    blobs = list(SafetensorsIngestPlugin().extract(p))
+    blobs: list = []
+    logged = logs_from(lambda: blobs.extend(SafetensorsIngestPlugin().extract(p)))
+
     assert blobs == []
+    assert "3 tensors" in logged, logged
 
 
-def test_safetensors_logs_framework_and_count(tmp_path: Path, caplog) -> None:
+def test_safetensors_logs_framework_and_count(tmp_path: Path) -> None:
+    """The log line is this plugin's entire output, so it is the assertion.
+
+    This test used to have no assertion at all, and took a ``caplog`` it never
+    read -- loguru does not go through ``logging``, so ``caplog`` would have
+    been empty anyway. It passed with the plugin's body deleted.
+    """
     p = _make_safetensors(tmp_path / "model.safetensors", framework="tf", tensor_count=5)
-    # Loguru -> logging bridge: just check the function doesn't raise
-    # and yields zero blobs. (Full caplog interop would need loguru
-    # propagation setup; the structural assertion is sufficient.)
-    list(SafetensorsIngestPlugin().extract(p))
+    logged = logs_from(lambda: list(SafetensorsIngestPlugin().extract(p)))
+
+    assert "framework=tf" in logged, logged
+    assert "5 tensors" in logged, logged
 
 
 def test_safetensors_handles_truncated_header(tmp_path: Path) -> None:
+    """A header shorter than it claims is reported, not silently ignored."""
     p = tmp_path / "broken.safetensors"
     # Header claims 1000 bytes but file ends after 100
     p.write_bytes(struct.pack("<Q", 1000) + b"{" * 90)
-    blobs = list(SafetensorsIngestPlugin().extract(p))
+    blobs: list = []
+    logged = logs_from(lambda: blobs.extend(SafetensorsIngestPlugin().extract(p)))
+
     assert blobs == []
+    assert "truncated" in logged, logged
+    assert "expected 1000 bytes, got 90" in logged, logged
 
 
 # ---------------------------------------------------------------------------
@@ -149,17 +167,32 @@ def test_pytorch_rejects_other_extensions(tmp_path: Path) -> None:
 
 
 def test_pytorch_extract_clean_yields_zero_blobs(tmp_path: Path) -> None:
+    """A benign checkpoint: the archive is read, and nothing is warned about."""
     p = _make_pytorch(tmp_path / "clean.pt", suspicious=False)
-    blobs = list(PyTorchIngestPlugin().extract(p))
+    blobs: list = []
+    logged = logs_from(lambda: blobs.extend(PyTorchIngestPlugin().extract(p)))
+
     assert blobs == []
+    assert "version=3" in logged, logged
+    assert "1 pickle stream(s)" in logged, logged
+    assert "RCE chains" not in logged, logged
 
 
 def test_pytorch_extract_suspicious_yields_zero_blobs(tmp_path: Path) -> None:
-    """Suspicious checkpoint: extract still yields zero blobs (no GPU
-    code) but logs a warning about the pickle opcodes."""
+    """Suspicious checkpoint: still zero blobs, and the warning names the opcodes.
+
+    Without the log assertion this is identical to the benign case above --
+    both said only ``== []``, which is what this plugin returns on every input,
+    so nothing distinguished a checkpoint that decodes an RCE chain from one
+    that does not.
+    """
     p = _make_pytorch(tmp_path / "suspicious.pt", suspicious=True)
-    blobs = list(PyTorchIngestPlugin().extract(p))
+    blobs: list = []
+    logged = logs_from(lambda: blobs.extend(PyTorchIngestPlugin().extract(p)))
+
     assert blobs == []
+    assert "RCE chains" in logged, logged
+    assert "GLOBAL" in logged and "REDUCE" in logged, logged
 
 
 def test_pytorch_handles_pre_1_6_bare_pickle(tmp_path: Path) -> None:
@@ -169,8 +202,11 @@ def test_pytorch_handles_pre_1_6_bare_pickle(tmp_path: Path) -> None:
     plugin = PyTorchIngestPlugin()
     head = p.read_bytes()[:1024]
     assert plugin.detect(p, head) is True  # extension match
-    blobs = list(plugin.extract(p))
+
+    blobs: list = []
+    logged = logs_from(lambda: blobs.extend(plugin.extract(p)))
     assert blobs == []  # bare-pickle path: detection-only, no parse
+    assert "pre-1.6 bare-pickle" in logged, logged
 
 
 # ---------------------------------------------------------------------------
@@ -241,6 +277,65 @@ def test_tensorrt_rejects_random_bytes(tmp_path: Path) -> None:
     p.write_bytes(b"\x00" * 256)
     plugin = TensorRTIngestPlugin()
     assert plugin.detect(p, p.read_bytes()[:1024]) is False
+
+
+# An engine begins with its magic. The extension used to be sufficient on its
+# own, and the magic test was a substring search over the first kilobyte --
+# between them any file named ``*.plan`` and any extensionless file with
+# ``de ad be ef`` near its start was claimed, and returned whole as a
+# ``trt_engine`` blob. These are the cases neither of those could decline.
+
+
+@pytest.mark.parametrize(
+    ("what", "name", "body"),
+    [
+        (
+            "plain text under a .plan name",
+            "notes.plan",
+            b"Deployment plan for the inference service.\nStep 1: build the engine.\n" * 20,
+        ),
+        (
+            "a YAML config under a .engine name",
+            "config.engine",
+            b"engine:\n  precision: fp16\n  workspace_mb: 4096\n" * 40,
+        ),
+        (
+            "the DEADBEEF sentinel 16 bytes in, not at 0",
+            "late_magic.bin",
+            b"\x00" * 16 + b"\xef\xbe\xad\xde" + b"\x00" * 512,
+        ),
+        (
+            "the magic in the middle of a text file",
+            "mention.trt",
+            b"the older sentinel is " + b"\xef\xbe\xad\xde" + b" at offset 22\n" * 20,
+        ),
+        ("an ELF that happens to be named .plan", "kernel.plan", b"\x7fELF" + b"\x00" * 512),
+    ],
+)
+def test_tensorrt_declines_what_does_not_begin_with_the_magic(
+    tmp_path: Path, what: str, name: str, body: bytes
+) -> None:
+    path = tmp_path / name
+    path.write_bytes(body)
+    assert TensorRTIngestPlugin().detect(path, path.read_bytes()[:1024]) is False, what
+
+
+@pytest.mark.parametrize("name", ["notes.plan", "late_magic.bin"])
+def test_no_trt_engine_blob_reaches_the_public_api_from_those(tmp_path: Path, name: str) -> None:
+    """``detect()`` is only half of it; what mattered was the fabricated blob."""
+    import gpu_extract
+
+    path = tmp_path / name
+    path.write_bytes(b"\x00" * 16 + b"\xef\xbe\xad\xde" + b"a plan, not an engine\n" * 30)
+    assert [b for b in gpu_extract.extract_blobs(path) if b.container_format == "trt_engine"] == []
+
+
+def test_tensorrt_still_claims_an_engine_that_begins_with_its_magic(tmp_path: Path) -> None:
+    """The companion the five declines need: tightening to nothing would pass
+    them all."""
+    p = _make_trt_engine(tmp_path / "model.plan")
+    assert TensorRTIngestPlugin().detect(p, p.read_bytes()[:1024]) is True
+    assert len(list(TensorRTIngestPlugin().extract(p))) == 1
 
 
 def test_tensorrt_extract_yields_one_blob(tmp_path: Path) -> None:
@@ -387,16 +482,24 @@ def test_onnx_rejects_random_bytes(tmp_path: Path) -> None:
 
 
 def test_onnx_extract_yields_zero_blobs(tmp_path: Path) -> None:
-    p = _make_onnx(tmp_path / "model.onnx")
-    blobs = list(OnnxIngestPlugin().extract(p))
+    """Zero blobs, and the metadata the parse recovered is in the log."""
+    p = _make_onnx(tmp_path / "model.onnx", ir_version=8, producer_name="pytorch")
+    blobs: list = []
+    logged = logs_from(lambda: blobs.extend(OnnxIngestPlugin().extract(p)))
+
     assert blobs == []
+    assert "ir_version=8" in logged, logged
+    assert "producer=pytorch" in logged, logged
 
 
 def test_onnx_handles_truncated_file(tmp_path: Path) -> None:
     p = tmp_path / "broken.onnx"
     p.write_bytes(b"\x08")  # 1 byte — under minimum
-    blobs = list(OnnxIngestPlugin().extract(p))
+    blobs: list = []
+    logged = logs_from(lambda: blobs.extend(OnnxIngestPlugin().extract(p)))
+
     assert blobs == []
+    assert "too small to be a real model" in logged, logged
 
 
 def test_onnx_parses_ir_version_metadata(tmp_path: Path) -> None:
@@ -472,16 +575,24 @@ def test_tflite_rejects_random_bytes(tmp_path: Path) -> None:
 
 
 def test_tflite_extract_yields_zero_blobs(tmp_path: Path) -> None:
+    """Zero blobs, and the identifier the parse recovered is in the log."""
     p = _make_tflite(tmp_path / "model.tflite")
-    blobs = list(TfliteIngestPlugin().extract(p))
+    blobs: list = []
+    logged = logs_from(lambda: blobs.extend(TfliteIngestPlugin().extract(p)))
+
     assert blobs == []
+    assert "schema_version=3" in logged, logged
+    assert "identifier=TFL3" in logged, logged
 
 
 def test_tflite_handles_truncated_file(tmp_path: Path) -> None:
     p = tmp_path / "broken.tflite"
     p.write_bytes(b"\x00")  # 1 byte
-    blobs = list(TfliteIngestPlugin().extract(p))
+    blobs: list = []
+    logged = logs_from(lambda: blobs.extend(TfliteIngestPlugin().extract(p)))
+
     assert blobs == []
+    assert "too small to be a real model" in logged, logged
 
 
 def test_tflite_parses_identifier(tmp_path: Path) -> None:

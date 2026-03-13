@@ -46,6 +46,11 @@ from gpu_extract.plugins.pytorch import PyTorchIngestPlugin
 from gpu_extract.plugins.spirv import SpirvIngestPlugin
 from gpu_extract.plugins.tensorrt import _KNOWN_MAGICS, TensorRTIngestPlugin
 
+#: More load commands than ``macho_host._MAX_LOAD_COMMANDS`` (65536) admits.
+#: Written out rather than derived from the constant, so raising the constant
+#: makes this test fail instead of making it build a bigger image.
+_PADDING_COMMANDS_PAST_THE_CAP = 65552
+
 FIXTURES = Path(__file__).resolve().parents[1] / "fixtures"
 DYLIB = FIXTURES / "macho" / "minimal_with_fatbin.dylib"
 DLL = FIXTURES / "pe" / "minimal_with_fatbin.dll"
@@ -145,29 +150,55 @@ def _warnings_from(fn) -> str:  # type: ignore[no-untyped-def]
     return buf.getvalue()
 
 
+def _logs_from(fn) -> str:  # type: ignore[no-untyped-def]
+    """Everything *fn* logs, INFO and above.
+
+    The PyTorch decoder reports a malformed stream at INFO, so a WARNING-only
+    sink cannot see the thing under test.
+    """
+    buf = io.StringIO()
+    sink = logger.add(buf, level="INFO", format="{message}")
+    try:
+        fn()
+    finally:
+        logger.remove(sink)
+    return buf.getvalue()
+
+
 # ---------------------------------------------------------------------------
 # Mach-O: the 32-bit section record is 68 bytes, not 72
 # ---------------------------------------------------------------------------
 
 
-def test_macho32_section_record_is_the_abi_size() -> None:
-    """``struct section`` is 16 + 16 + 9 x u32. A tenth u32 shifts every
-    record after the first by four bytes."""
-    assert struct.calcsize(_MACHO32_SEC) == 68
+@pytest.mark.parametrize("payload_index", [0, 1, 2, 3])
+def test_macho32_walks_section_records_at_the_abi_stride(tmp_path: Path, payload_index: int) -> None:
+    """``struct section`` is 16 + 16 + 9 x u32 = 68 bytes.
 
-
-def test_macho32_finds_a_gpu_section_that_is_not_the_first(tmp_path: Path) -> None:
-    """At a 72-byte stride this image yielded nothing at all."""
-    image = _macho32_with_sections(
-        FATBIN.read_bytes(),
-        [b"__filler".ljust(16, b"\x00"), b"__nv_fatbin".ljust(16, b"\x00")],
-        payload_index=1,
-    )
-    path = tmp_path / "two_sections.dylib"
+    The plugin read a tenth u32, so every record after index 0 was four bytes
+    late and the drift compounded: index 1 was 4 bytes off, index 3 twelve.
+    This asserts the stride through the only thing that can observe it -- the
+    plugin finding the GPU section wherever in the table it sits. The old test
+    here was ``struct.calcsize`` on this file's own format string, which is
+    true of the test and says nothing about the plugin; it passed with the
+    72-byte stride in place.
+    """
+    names = [f"__filler{i}".encode().ljust(16, b"\x00") for i in range(4)]
+    names[payload_index] = b"__nv_fatbin".ljust(16, b"\x00")
+    image = _macho32_with_sections(FATBIN.read_bytes(), names, payload_index=payload_index)
+    path = tmp_path / f"sections_{payload_index}.dylib"
     path.write_bytes(image)
 
     plugin = MachoHostIngestPlugin()
     assert plugin.detect(path, image[:1024]) is True
+
+    sections = plugin._gpu_sections(path)
+    assert [name for name, _off, _size in sections] == ["__nv_fatbin"]
+    # A wrong stride does not only lose the record -- it reads the offset and
+    # size out of the middle of the neighbouring one, so pin those too.
+    _name, offset, size = sections[0]
+    assert size == len(FATBIN.read_bytes())
+    assert image[offset : offset + size] == FATBIN.read_bytes()
+
     blobs = list(plugin.extract(path))
     assert len(blobs) == 1
     assert blobs[0].vendor == "nvidia"
@@ -271,10 +302,97 @@ def test_java_class_file_is_not_mistaken_for_a_universal_binary(tmp_path: Path) 
     assert MachoHostIngestPlugin().detect(path, path.read_bytes()[:1024]) is False
 
 
-def test_fat_header_with_an_absurd_slice_count_is_capped(tmp_path: Path) -> None:
-    path = tmp_path / "many.dylib"
-    path.write_bytes(struct.pack(">II", 0xCAFEBABE, 0xFFFFFFFF) + b"\x00" * 4096)
+def _fat_wrapper_with_slice_at_index(image: bytes, *, nfat: int, index: int) -> bytes:
+    """A fat table declaring *nfat* slices, only entry *index* of which is real.
+
+    Every other entry is zeroed, which the bounds check rejects, so the number
+    of entries the walk reaches is the only thing that decides whether the
+    image is found.
+    """
+    slice_off = 0x8000
+    out = bytearray(struct.pack(">II", 0xCAFEBABE, nfat))
+    out += bytes(20 * nfat)
+    struct.pack_into(">IIIII", out, 8 + index * 20, 0x01000007, 3, slice_off, len(image), 12)
+    out += b"\x00" * (slice_off - len(out))
+    out += image
+    return bytes(out)
+
+
+def test_fat_slices_past_the_cap_are_not_walked(tmp_path: Path) -> None:
+    """``_MAX_FAT_ARCHS`` must bound the walk, not merely be declared.
+
+    The old test pointed a 0xFFFFFFFF slice count at 4 KB of zeros and asserted
+    ``== []``. An *uncapped* walk returns ``[]`` on that input too -- the bounds
+    check on each entry produces the empty list, and the cap is never what is
+    being observed. Raising ``_MAX_FAT_ARCHS`` to 2**32 left the suite green.
+
+    Here the difference is visible: a real slice sits at index 100, past the
+    64-slice cap, and must not be reached.
+    """
+    thin = DYLIB.read_bytes()
+    beyond = tmp_path / "beyond_cap.dylib"
+    beyond.write_bytes(_fat_wrapper_with_slice_at_index(thin, nfat=200, index=100))
+    assert MachoHostIngestPlugin()._gpu_sections(beyond) == []
+    assert list(MachoHostIngestPlugin().extract(beyond)) == []
+
+
+def test_fat_slices_within_the_cap_are_walked(tmp_path: Path) -> None:
+    """The companion the test above needs to mean anything.
+
+    Same builder, same 200-entry table, one real slice -- placed at index 10
+    instead of 100. It is found, so the empty result above is the cap doing its
+    job rather than the image being unreadable.
+    """
+    thin = DYLIB.read_bytes()
+    within = tmp_path / "within_cap.dylib"
+    within.write_bytes(_fat_wrapper_with_slice_at_index(thin, nfat=200, index=10))
+    assert [name for name, _off, _size in MachoHostIngestPlugin()._gpu_sections(within)] == ["__nv_fatbin"]
+    assert len(list(MachoHostIngestPlugin().extract(within))) == 1
+
+
+def _macho64_with_padding_load_commands(payload: bytes, sectname: bytes, *, n_padding: int) -> bytes:
+    """A 64-bit Mach-O whose GPU segment sits behind *n_padding* load commands.
+
+    The padding commands are eight bytes each and carry a command id the
+    plugin ignores, so the only thing they cost is an iteration of the walk.
+    """
+    hdr_fmt, seg_fmt, sec_fmt = "<IIIIIIII", "<II16sQQQQIIII", "<16s16sQQIIIIIIII"
+    hdr_size = struct.calcsize(hdr_fmt)
+    pad = struct.pack("<II", 0x99, 8) * n_padding
+    seg_cmdsize = struct.calcsize(seg_fmt) + struct.calcsize(sec_fmt)
+    cmdsize_total = len(pad) + seg_cmdsize
+    data_off = (hdr_size + cmdsize_total + 0xF) & ~0xF
+    segname = b"__NVIDIA".ljust(16, b"\x00")
+    seg = struct.pack(seg_fmt, 0x19, seg_cmdsize, segname, 0, len(payload), data_off, len(payload), 7, 7, 1, 0)
+    sec = struct.pack(sec_fmt, sectname, segname, 0, len(payload), data_off, 4, 0, 0, 0, 0, 0, 0)
+    header = struct.pack(hdr_fmt, 0xFEEDFACF, 0x01000007, 3, 6, n_padding + 1, cmdsize_total, 1, 0)
+    body = header + pad + seg + sec
+    return body + b"\x00" * (data_off - len(body)) + payload
+
+
+def test_load_commands_past_the_cap_are_not_walked(tmp_path: Path) -> None:
+    """``_MAX_LOAD_COMMANDS`` must bound the walk, not merely be declared.
+
+    ``ncmds`` is a 32-bit field, so a header can name four billion commands.
+    The walk stops at the end of the buffer regardless, which is why the cap
+    could be raised to 2**32 with every test still passing -- nothing built an
+    image with more commands than the cap. This one does.
+    """
+    image = _macho64_with_padding_load_commands(
+        FATBIN.read_bytes(), b"__nv_fatbin".ljust(16, b"\x00"), n_padding=_PADDING_COMMANDS_PAST_THE_CAP
+    )
+    path = tmp_path / "too_many_commands.dylib"
+    path.write_bytes(image)
     assert MachoHostIngestPlugin()._gpu_sections(path) == []
+
+
+def test_load_commands_within_the_cap_are_walked(tmp_path: Path) -> None:
+    """Same image, 64 padding commands instead of 65552."""
+    image = _macho64_with_padding_load_commands(FATBIN.read_bytes(), b"__nv_fatbin".ljust(16, b"\x00"), n_padding=64)
+    path = tmp_path / "few_commands.dylib"
+    path.write_bytes(image)
+    assert [name for name, _off, _size in MachoHostIngestPlugin()._gpu_sections(path)] == ["__nv_fatbin"]
+    assert len(list(MachoHostIngestPlugin().extract(path))) == 1
 
 
 # ---------------------------------------------------------------------------
@@ -415,12 +533,45 @@ def test_pytorch_warns_on_a_real_reduce_chain(tmp_path: Path) -> None:
 
 
 def test_pytorch_truncated_pickle_does_not_escape(tmp_path: Path) -> None:
-    """A stream that stops mid-opcode is decoded as far as it goes."""
+    """A stream that stops mid-opcode is reported, not raised.
+
+    ``== []`` alone could not see this: the plugin yields no blobs on every
+    input, so the assertion held whether the decoder swallowed the failure,
+    logged it, or was never called. The log line is the observable.
+    """
     import pickle
 
     stream = pickle.dumps({"weight": [1.0, 2.0]}, protocol=2)
     path = _checkpoint(tmp_path / "truncated.pt", stream[: len(stream) // 2])
-    assert list(PyTorchIngestPlugin().extract(path)) == []
+
+    blobs: list = []
+    logged = _logs_from(lambda: blobs.extend(PyTorchIngestPlugin().extract(path)))
+    assert blobs == []
+    assert "not a decodable pickle stream" in logged, logged
+    assert "RCE chains" not in logged, logged
+
+
+def test_pytorch_keeps_the_opcodes_decoded_before_a_truncation(tmp_path: Path) -> None:
+    """ "As far as it goes" means the partial decode is kept, not discarded.
+
+    A REDUCE chain with only its final STOP missing still contains a REDUCE
+    chain. Reporting nothing because the stream ended badly would let a
+    truncated checkpoint hide the very thing the scan is for.
+    """
+    import pickle
+
+    class _Callable:
+        def __reduce__(self) -> tuple:  # type: ignore[type-arg]
+            return (eval, ("1+1",))
+
+    stream = pickle.dumps(_Callable(), protocol=2)
+    assert stream.endswith(b"."), "STOP is the byte being removed"
+    path = _checkpoint(tmp_path / "truncated_evil.pt", stream[:-1])
+
+    logged = _logs_from(lambda: list(PyTorchIngestPlugin().extract(path)))
+    assert "not a decodable pickle stream" in logged, logged
+    assert "RCE chains" in logged, logged
+    assert "GLOBAL" in logged and "REDUCE" in logged, logged
 
 
 # ---------------------------------------------------------------------------

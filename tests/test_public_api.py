@@ -14,12 +14,16 @@ from __future__ import annotations
 
 from pathlib import Path
 
-import pytest
-
 import gpu_extract
 from gpu_extract import ExtractorPlugin, extract_blobs, iter_plugins
 
 FIXTURES = Path(__file__).resolve().parents[1] / "fixtures"
+
+#: A three-entry CUDA 12.x fatbin: sm_80, sm_86 and sm_90 in one file. Committed
+#: rather than synthesised, because what these tests are about is the sweep
+#: producing the same answer as the loop a caller would write by hand, and a
+#: builder shared with the tests would not prove that about a real container.
+MULTI_FATBIN = FIXTURES / "cubins" / "saxpy_multi.fatbin"
 
 
 def test_exports_the_protocol_it_tells_people_to_implement() -> None:
@@ -32,12 +36,15 @@ def test_head_size_is_stated_once_and_matches_the_docs() -> None:
 
 
 def test_extract_blobs_matches_the_manual_loop() -> None:
-    """The convenience function must not be a different code path."""
+    """The convenience function must not be a different code path.
 
-    src = FIXTURES / "cubins" / "saxpy_multi.fatbin"
-    if not src.exists():
-        pytest.skip("saxpy_multi.fatbin fixture not available")
+    This and ``test_one_failing_extractor_does_not_stop_the_sweep`` below used
+    to skip when ``saxpy_multi.fatbin`` was absent, and it was absent -- so the
+    two behaviours the README sells were never exercised in CI. The fixture is
+    9 KB and is now committed, and the skips are gone with it.
+    """
 
+    src = MULTI_FATBIN
     via_helper = [(b.vendor, b.target_arch, b.blob_id) for b in extract_blobs(src)]
 
     head = src.open("rb").read(gpu_extract.DETECT_HEAD_BYTES)
@@ -48,7 +55,8 @@ def test_extract_blobs_matches_the_manual_loop() -> None:
         for b in plugin.extract(src)
     ]
     assert via_helper == manual
-    assert len(via_helper) == 3  # sm_80, sm_86, sm_90
+    assert len(via_helper) == 3
+    assert [arch for _vendor, arch, _id in via_helper] == ["sm_80", "sm_86", "sm_90"]
 
 
 def test_extract_blobs_is_quiet_on_an_unrecognised_file(tmp_path: Path) -> None:
@@ -72,10 +80,7 @@ def test_one_failing_extractor_does_not_stop_the_sweep(tmp_path: Path) -> None:
             raise gpu_extract.ExtractError("this container is broken")
             yield  # pragma: no cover -- generator marker
 
-    src = FIXTURES / "cubins" / "saxpy_multi.fatbin"
-    if not src.exists():
-        pytest.skip("saxpy_multi.fatbin fixture not available")
-
+    src = MULTI_FATBIN
     plugins = [Exploding(), *iter_plugins()]
     blobs = list(extract_blobs(src, plugins=plugins))  # type: ignore[arg-type]
     assert len(blobs) == 3, "a failing extractor swallowed the working ones"

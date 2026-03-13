@@ -1,14 +1,18 @@
 # SPDX-FileCopyrightText: 2026 Christopher Wright
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
-"""Shared pytest fixtures: synthetic container builders."""
+"""Shared pytest fixtures: synthetic container builders and log capture."""
 
 from __future__ import annotations
 
+import io
 import struct
-from pathlib import Path
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from typing import Any
 
 import pytest
+from loguru import logger
 
 # ELF e_machine constant for the AMDGPU architecture (see elf.h).
 EM_AMDGPU = 224
@@ -241,30 +245,9 @@ def make_cubin(
 
 
 @pytest.fixture
-def saxpy_cubin_path() -> Path:
-    """Path to the pre-generated saxpy_sm80.cubin test fixture."""
-    p = Path(__file__).resolve().parents[1] / "fixtures" / "cubins" / "saxpy_sm80.cubin"
-    if not p.exists():
-        # Deliberately hard-fail rather than synthesising one. A generated
-        # stand-in would let a test pass against a file that proves nothing,
-        # and this path used to write into a tests/fixtures/ directory that
-        # does not exist, shadowing the real corpus.
-        pytest.fail(f"missing committed fixture: {p}")
-    return p
-
-
-@pytest.fixture
 def cubin_bytes() -> bytes:
     """Raw bytes for a minimal sm_80 cubin with a saxpy kernel."""
     return make_cubin(sm_version=80, kernel_names=["saxpy"])
-
-
-@pytest.fixture
-def tmp_cubin(tmp_path: Path) -> Path:
-    """Write a cubin to a temporary directory and return its path."""
-    cubin_file = tmp_path / "saxpy_sm80.cubin"
-    cubin_file.write_bytes(make_cubin(sm_version=80, kernel_names=["saxpy"]))
-    return cubin_file
 
 
 # ---------------------------------------------------------------------------
@@ -442,24 +425,44 @@ def make_amd_code_object(
 
 
 @pytest.fixture
-def saxpy_amd_co_path() -> Path:
-    """Path to the pre-generated saxpy_gfx1100.co test fixture."""
-    p = Path(__file__).resolve().parents[1] / "fixtures" / "code_objects" / "saxpy_gfx1100.co"
-    if not p.exists():
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_bytes(make_amd_code_object(gfx_target_mach=0x41, kernel_names=["saxpy"]))
-    return p
-
-
-@pytest.fixture
 def amd_co_bytes() -> bytes:
     """Raw bytes for a minimal gfx1100 AMD code object with a saxpy kernel."""
     return make_amd_code_object(gfx_target_mach=0x41, kernel_names=["saxpy"])
 
 
-@pytest.fixture
-def tmp_amd_co(tmp_path: Path) -> Path:
-    """Write an AMD code object to a temporary directory and return its path."""
-    co_file = tmp_path / "saxpy_gfx1100.co"
-    co_file.write_bytes(make_amd_code_object(gfx_target_mach=0x41, kernel_names=["saxpy"]))
-    return co_file
+# ---------------------------------------------------------------------------
+# Log capture
+# ---------------------------------------------------------------------------
+#
+# Several plugins are detection-only: they parse a container, log what they
+# found and yield no blobs at all. ``assert list(plugin.extract(p)) == []`` is
+# unconditionally true for those, so it observes nothing -- deleting the whole
+# parse leaves it green. The log line *is* the output, so the tests read it.
+#
+# loguru does not go through ``logging``, so pytest's ``caplog`` sees nothing
+# from these plugins. Attach a real sink instead.
+
+
+@contextmanager
+def capture_logs(level: str = "DEBUG") -> Iterator[io.StringIO]:
+    """Collect everything loguru emits at *level* or above while the block runs.
+
+    The buffer is filled as the block executes, so read it after the block --
+    or after consuming whatever generator the block created, since a plugin's
+    ``extract()`` logs nothing until it is iterated.
+    """
+
+    buf = io.StringIO()
+    sink_id = logger.add(buf, level=level, format="{level} | {message}")
+    try:
+        yield buf
+    finally:
+        logger.remove(sink_id)
+
+
+def logs_from(fn: "Callable[[], Any]", level: str = "DEBUG") -> str:
+    """Run *fn* with a sink attached and return everything it logged."""
+
+    with capture_logs(level) as buf:
+        fn()
+    return buf.getvalue()

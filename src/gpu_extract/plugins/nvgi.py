@@ -73,6 +73,8 @@ _MAX_VBIOS_BYTES = 64 * 1024 * 1024
 _PLUGIN_NAME = "nvgi_vbios"
 
 _NVGI_MAGIC = b"NVGI"
+_PCI_VENDOR_NVIDIA = 0x10DE
+_NVGI_HEADER_MIN = 0x10
 _PCI_OPROM_SIG = b"\x55\xaa"
 _PCIR_TAG = b"PCIR"
 _NPDS_TAG = b"NPDS"
@@ -209,6 +211,33 @@ def _find_bit_table_strings(data: bytes) -> list[str]:
     return dedup
 
 
+def _nvgi_header_is_plausible(data: bytes, offset: int) -> bool:
+    """Corroborate an ``NVGI`` magic with a second field.
+
+    Four bytes is a weak signal: any file whose first four characters happen
+    to be those letters was claimed and reported as a VBIOS, with the whole
+    input returned as the blob. A real header carries an image-table offset
+    that must land inside the image, and the NVIDIA PCI vendor id at 0x0c.
+    Requiring one of those to hold costs nothing on a genuine image.
+    """
+
+    end = offset + _NVGI_HEADER_MIN
+    if len(data) < end:
+        return False
+
+    image_table_offset = struct.unpack_from("<I", data, offset + 4)[0]
+    vendor_word = struct.unpack_from("<I", data, offset + 0x0C)[0]
+
+    # The vendor id is interleaved into that word on the images observed, so
+    # match its low half rather than the whole thing.
+    if (vendor_word & 0xFFFF) == _PCI_VENDOR_NVIDIA:
+        return True
+
+    # Otherwise the image table has to point somewhere real: past the header
+    # and inside the file.
+    return _NVGI_HEADER_MIN <= image_table_offset < max(len(data), 1)
+
+
 class NvgiVbiosIngestPlugin:
     """Ingest plugin for NVIDIA NVGI VBIOS containers.
 
@@ -233,7 +262,7 @@ class NvgiVbiosIngestPlugin:
         rather than demanding it be first.  Nothing else opens the file.
         """
         if content_head[:4] == _NVGI_MAGIC:
-            return True
+            return _nvgi_header_is_plausible(content_head, 0)
         if content_head[:2] != _PCI_OPROM_SIG and source_path.suffix.lower() not in self.supported_extensions:
             return False
         return self._find_nvgi_offset(source_path) is not None

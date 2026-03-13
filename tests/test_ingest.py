@@ -207,40 +207,54 @@ def _make_cubin(
     return bytes(cubin)
 
 
+#: The two entry-header layouts seen in the wild, and where each puts the SM.
+#:
+#: CUDA 11.x writes a 32-byte header with ``sm_version`` at +20. CUDA 12.x
+#: writes 64 bytes and moved the field to +28; +20 then holds the high half of
+#: ``compressed_size``, which reads as zero, so a parser that always reads +20
+#: labels every CUDA 12.x cubin ``sm_0`` -> ``"unknown"``.
+#:
+#: Only the 32-byte form was ever built here, so the corrected branch had no
+#: synthetic coverage at all: reverting the fix changed nothing any test in
+#: this file could see.
+_CUDA_11_HEADER_SIZE = 32
+_CUDA_11_SM_OFFSET = 20
+_CUDA_12_HEADER_SIZE = 64
+_CUDA_12_SM_OFFSET = 28
+
+_SM_OFFSET_BY_HEADER_SIZE = {
+    _CUDA_11_HEADER_SIZE: _CUDA_11_SM_OFFSET,
+    _CUDA_12_HEADER_SIZE: _CUDA_12_SM_OFFSET,
+}
+
+
 def _make_fatbin_entry(
     cubin_data: bytes,
     sm_version: int = 80,
     kind: int = 2,  # ELF
+    entry_header_size: int = _CUDA_11_HEADER_SIZE,
 ) -> bytes:
     """Build a single fatbin entry (header + cubin payload).
 
-    Uses CUDA 11.x's 32-byte entry header layout (sm_version at +20).
-    The parser only reads sm_version when ``entry_header_size >= 32``
-    to avoid mis-reading shorter headers, so the test layout must
-    match the parser's lower bound.
+    *entry_header_size* selects the layout: 32 for CUDA 11.x, 64 for CUDA 12.x.
+    The SM field goes wherever that layout puts it, and nowhere else -- writing
+    it at both offsets would make a parser reading the wrong one look correct.
     """
-    entry_header_size = 32  # CUDA 11.x layout
+    sm_offset = _SM_OFFSET_BY_HEADER_SIZE[entry_header_size]
     payload_size = len(cubin_data)
 
-    header = struct.pack(
-        "<HHIQxxxxI",
-        kind,  # kind
-        0,  # unknown1
-        entry_header_size,  # header_size
-        payload_size,  # payload_size (8 bytes)
-        # 4 bytes unknown2 (xxx padded)
-        sm_version,  # sm_version
-    )
-    # Pad or truncate to entry_header_size
-    if len(header) < entry_header_size:
-        header = header + b"\x00" * (entry_header_size - len(header))
-    else:
-        header = header[:entry_header_size]
+    header = bytearray(entry_header_size)
+    struct.pack_into("<HHI", header, 0, kind, 0, entry_header_size)
+    struct.pack_into("<Q", header, 8, payload_size)
+    struct.pack_into("<I", header, sm_offset, sm_version)
 
-    return header + cubin_data
+    return bytes(header) + cubin_data
 
 
-def _make_fatbin(entries: list[tuple] | None = None) -> bytes:
+def _make_fatbin(
+    entries: list[tuple] | None = None,
+    entry_header_size: int = _CUDA_11_HEADER_SIZE,
+) -> bytes:
     """Build a minimal fatbin container.
 
     Each entry in *entries* is ``(cubin_data, sm_version)``.
@@ -252,7 +266,7 @@ def _make_fatbin(entries: list[tuple] | None = None) -> bytes:
     # Build fatbin entries
     all_entries = bytearray()
     for cubin_data, sm_ver in entries:
-        entry = _make_fatbin_entry(cubin_data, sm_version=sm_ver)
+        entry = _make_fatbin_entry(cubin_data, sm_version=sm_ver, entry_header_size=entry_header_size)
         all_entries.extend(entry)
 
     # Fatbin container header: magic(4) + version(2) + header_size(2) + total_size(8)
@@ -554,6 +568,56 @@ class TestFatbinIngestPlugin:
     def test_fatbin_magic_bytes(self, fatbin_plugin: FatbinIngestPlugin) -> None:
         """Fatbin magic bytes are correct."""
         assert fatbin_plugin.supported_magic_bytes == [b"\x50\xed\x55\xba"]
+
+    @pytest.mark.parametrize(
+        ("entry_header_size", "layout"),
+        [(_CUDA_11_HEADER_SIZE, "CUDA 11.x, sm at +20"), (_CUDA_12_HEADER_SIZE, "CUDA 12.x, sm at +28")],
+    )
+    def test_sm_version_is_read_from_the_offset_the_layout_uses(
+        self, fatbin_plugin: FatbinIngestPlugin, tmp_path: Path, entry_header_size: int, layout: str
+    ) -> None:
+        """Both entry-header layouts must decode to the same architecture.
+
+        Reading +20 unconditionally is the bug: the CUDA 12.x case then comes
+        back ``"unknown"``. Reading +28 unconditionally is the mirror image and
+        breaks CUDA 11.x, so both directions are covered.
+        """
+        fatbin_file = tmp_path / f"entry_{entry_header_size}.fatbin"
+        fatbin_file.write_bytes(_make_fatbin([(_make_cubin(sm_version=86), 86)], entry_header_size=entry_header_size))
+
+        blobs = list(fatbin_plugin.extract(fatbin_file))
+        assert len(blobs) == 1, layout
+        assert blobs[0].target_arch == "sm_86", layout
+        assert blobs[0].container_metadata["fatbin_entry_header_size"] == entry_header_size
+        assert blobs[0].container_metadata["fatbin_sm_version"] == 86
+
+    def test_the_two_layouts_really_do_differ(self) -> None:
+        """The builder must put the SM in one place per layout, not both.
+
+        A builder that wrote the value at +20 *and* +28 would make both cases
+        above pass under either bug. This asserts the two headers disagree at
+        the offset that matters.
+        """
+        cubin = _make_cubin(sm_version=86)
+        eleven = _make_fatbin_entry(cubin, sm_version=86, entry_header_size=_CUDA_11_HEADER_SIZE)
+        twelve = _make_fatbin_entry(cubin, sm_version=86, entry_header_size=_CUDA_12_HEADER_SIZE)
+
+        assert struct.unpack_from("<I", eleven, _CUDA_11_SM_OFFSET)[0] == 86
+        assert struct.unpack_from("<I", twelve, _CUDA_12_SM_OFFSET)[0] == 86
+        # The CUDA 12.x header's +20 slot is the high half of compressed_size,
+        # and reads as zero -- which is exactly why the wrong read is silent.
+        assert struct.unpack_from("<I", twelve, _CUDA_11_SM_OFFSET)[0] == 0
+
+    def test_multiple_cuda_12_entries_each_keep_their_own_sm(
+        self, fatbin_plugin: FatbinIngestPlugin, tmp_path: Path
+    ) -> None:
+        """The shape the committed ``saxpy_multi.fatbin`` fixture has."""
+        entries = [(_make_cubin(sm_version=sm), sm) for sm in (80, 86, 90)]
+        fatbin_file = tmp_path / "multi12.fatbin"
+        fatbin_file.write_bytes(_make_fatbin(entries, entry_header_size=_CUDA_12_HEADER_SIZE))
+
+        blobs = list(fatbin_plugin.extract(fatbin_file))
+        assert [b.target_arch for b in blobs] == ["sm_80", "sm_86", "sm_90"]
 
     def test_extract_from_bytes(self, fatbin_plugin: FatbinIngestPlugin, fatbin_bytes: bytes) -> None:
         """extract_from_bytes() works on raw byte data."""
