@@ -145,7 +145,7 @@ class TestAmdOffloadDetection:
         linker produces while every real ROCm host binary went undetected.
         The ELF built here has its names where a linker puts them.
         """
-        from test_plugin_detection_fixes import build_host_elf
+        from tests.test_plugin_detection_fixes import build_host_elf
 
         path = tmp_path / "host.elf"
         path.write_bytes(build_host_elf([(".hip_fatbin", b"\x00" * 256)]))
