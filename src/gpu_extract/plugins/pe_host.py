@@ -26,7 +26,7 @@ from pathlib import Path
 
 from loguru import logger
 
-from gpu_extract._safe import Budget, DisjointRanges, conflicting_extents, read_slice, unpack_at
+from gpu_extract._safe import Budget, conflicting_extents, read_slice, unpack_at
 from gpu_extract._sections import pe_names
 from gpu_extract.exceptions import ExtractError, UnsupportedFormatError
 from gpu_extract.plugins.amd_clang_bundle import CLANG_OFFLOAD_MAGIC, AmdClangBundleIngestPlugin
