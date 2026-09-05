@@ -265,7 +265,21 @@ class NvgiVbiosIngestPlugin:
             return _nvgi_header_is_plausible(content_head, 0)
         if content_head[:2] != _PCI_OPROM_SIG and source_path.suffix.lower() not in self.supported_extensions:
             return False
-        return self._find_nvgi_offset(source_path) is not None
+        # The search branch has to corroborate too. Accepting four ASCII bytes
+        # found anywhere in a megabyte is not evidence of anything: it claimed a
+        # CSV, a PNG with the letters in a tEXt chunk, and a run of zeros with
+        # them planted at offset 2000. The offset-0 branch above was checked and
+        # this one was not, which is the whole defect.
+        found = self._find_nvgi_offset(source_path)
+        if found is None:
+            return False
+        try:
+            with source_path.open("rb") as fh:
+                fh.seek(found)
+                header = fh.read(_NVGI_HEADER_MIN)
+        except OSError:
+            return False
+        return _nvgi_header_is_plausible(header, 0)
 
     @staticmethod
     def _find_nvgi_offset(source_path: Path) -> int | None:
@@ -299,9 +313,19 @@ class NvgiVbiosIngestPlugin:
 
     def extract(self, source_path: Path) -> Iterator[GPUCodeBlob]:
         try:
+            # The VBIOS bound detect() already applies, not a separate
+            # general-purpose one: a 2 GiB "VBIOS" is not a VBIOS, and having
+            # extract() accept 32x what detect() will look at made the pair
+            # disagree about what this plugin is even for.
+            if source_path.stat().st_size > _MAX_VBIOS_BYTES:
+                logger.warning("nvgi: {} is past the {}-byte VBIOS cap", source_path, _MAX_VBIOS_BYTES)
+                return
             data = source_path.read_bytes()
         except OSError as exc:
             logger.warning("nvgi: read failed for {}: {}", source_path, exc)
+            return
+        except MemoryError as exc:
+            logger.warning("nvgi: {} did not fit in memory: {}", source_path, exc)
             return
 
         nvgi_markers = [m.start() for m in re.finditer(re.escape(_NVGI_MAGIC), data)]
@@ -311,6 +335,19 @@ class NvgiVbiosIngestPlugin:
         # A dumped ROM leads with its legacy option ROM, so the header is not
         # necessarily at zero and every field below is read relative to it.
         nvgi_off = nvgi_markers[0]
+
+        # detect() applies this test, but only to the 1 KiB head it is given.
+        # A magic sitting past that head reaches extract() unexamined, and four
+        # bytes is a weak enough signal that the whole file came back as a
+        # VBIOS on the strength of them. Re-check on the buffer we actually
+        # have: the same test, now with the bytes to run it against.
+        if not _nvgi_header_is_plausible(data, nvgi_off):
+            logger.warning(
+                "nvgi: {} carries an NVGI magic at {} that no second field corroborates; " "no blob emitted",
+                source_path,
+                nvgi_off,
+            )
+            return
 
         # Header fields observed on the captured A100 VBIOS.  These are
         # NVIDIA-internal layout; we surface them as opaque values for

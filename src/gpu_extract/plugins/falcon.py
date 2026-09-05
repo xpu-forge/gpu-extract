@@ -234,7 +234,14 @@ def _looks_like_firmware(data: bytes) -> bool:
     if data.startswith(_NOT_FIRMWARE_MAGICS):
         return False
 
-    window = data[:4096]
+    # Sample the head, the middle and the tail, not just the front. A file that
+    # is plausible for one kilobyte and then holds a PNG and a megabyte of zeros
+    # passed a head-only check and came back as a 1 MB "firmware" blob.
+    if len(data) <= 12288:
+        window = data
+    else:
+        middle = len(data) // 2
+        window = data[:4096] + data[middle : middle + 4096] + data[-4096:]
 
     # Compiled code is not text. JSON, CSV, Markdown and logs all are.
     printable = sum(1 for b in window if 0x20 <= b < 0x7F or b in (0x09, 0x0A, 0x0D))
@@ -319,6 +326,17 @@ class FalconIngestPlugin:
             return
         except MemoryError as exc:
             logger.warning("falcon: {} does not fit in memory: {}", source_path, exc)
+            return
+
+        # detect() only ever saw the first kilobyte, and the head is not the
+        # file. Re-check what we are actually about to emit -- extract() is
+        # reachable directly, since the package documents iter_plugins() plus
+        # detect() as a supported loop.
+        if not _looks_like_firmware(data):
+            logger.warning(
+                "falcon: {} does not look like firmware once read in full; no blob emitted",
+                source_path,
+            )
             return
 
         # The file can have grown between the stat and the read; the ceiling is

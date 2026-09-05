@@ -38,6 +38,20 @@ EM_CUDA = 190
 # ended the caller's directory sweep on the first bad file.
 _MAX_CUBIN_BYTES = 2 * 1024 * 1024 * 1024
 
+# The lowest SM version NVIDIA has shipped in this ELF format: sm_20, Fermi.
+#
+# This was 50, on the claim that nothing below it exists.  That is simply
+# false -- Fermi is sm_20/sm_21 and Kepler is sm_30/sm_35/sm_37 -- and using
+# it as the layout discriminator turned every pre-Maxwell cubin into
+# ``unknown``.  Both the format markers (0x02, 0x04, 0x0a) and the legacy
+# version nibble at bits[15:8] (0x05, 0x0d) sit below 20, and no SM version
+# does, so 20 separates "this byte is an architecture" from "this byte is
+# structure" for every layout observed.
+_MIN_KNOWN_SM = 20
+# Upper sanity bound.  Room for architectures past sm_121 without accepting
+# an arbitrary byte from a corrupt header as an architecture.
+_MAX_KNOWN_SM = 200
+
 # ELF identification constants
 ELFCLASS32 = 1
 ELFCLASS64 = 2
@@ -147,25 +161,53 @@ class CubinIngestPlugin:
 
         Returns ``(sm, suffix)`` where ``sm`` is the SM version as an
         integer (e.g. 80 for sm_80, 100 for sm_100) and ``suffix`` is
-        the optional ``"a"`` arch-variant flag (e.g. sm_90a, sm_120a).
+        the optional ``"a"``/``"f"`` arch-variant flag (e.g. sm_90a).
+        ``(0, "")`` means "could not determine" and surfaces as
+        ``target_arch == "unknown"``.
 
-        Two e_flags layouts exist:
+        Two ``e_flags`` layouts exist, and which one is in use is decided
+        by the **low byte**:
 
-        * **Legacy (Maxwell..Hopper)**: SM version × 1 in the low byte.
-          ``e_flags & 0xff`` directly yields 50/52/60/61/70/75/80/86/89/90.
-          The ``a`` suffix is encoded in bits[15:8] (`0x0d` for sm_90a).
+        * **Legacy layout** -- the low byte *is* the SM version.
+          ``e_flags & 0xff`` yields 50/52/60/61/70/75/80/86/89/90.
 
-        * **Blackwell+ (sm_100/sm_101/sm_120 and arch variants)**: low
-          byte holds a format-v2 marker (``0x02`` = base, ``0x0a`` =
-          base | arch-variant flag) and the SM version moves to
-          bits[15:8].  Concretely::
+        * **Versioned layout** -- the low byte is a small format marker
+          and the SM version moves to bits[15:8]::
 
-              sm_100   e_flags=0x06006402  low=0x02  sm@[15:8]=0x64=100
-              sm_120   e_flags=0x06007802  low=0x02  sm@[15:8]=0x78=120
-              sm_120a  e_flags=0x0600780a  low=0x0a  sm@[15:8]=0x78=120
+              sm_100  (CUDA 12) e_flags=0x06006402 low=0x02 sm@[15:8]=0x64=100
+              sm_120a (CUDA 12) e_flags=0x0600780a low=0x0a sm@[15:8]=0x78=120
+              sm_80   (CUDA 13) e_flags=0x06005004 low=0x04 sm@[15:8]=0x50=80
+              sm_90   (CUDA 13) e_flags=0x06005a04 low=0x04 sm@[15:8]=0x5a=90
 
-        Without this branch the parser reads the low byte for Blackwell
-        cubins and returns nonsensical ``sm_2`` / ``sm_10`` labels.
+        The two are told apart by asking *which byte looks like an
+        architecture*, not by enumerating markers.  SM versions run from
+        20 (Fermi) to 121; the format markers (0x02, 0x04, 0x0a) and the
+        legacy version nibble at bits[15:8] (0x05, 0x0d) all sit below
+        20.  So exactly one of the two bytes is in SM range, and that
+        one is the version.  When both are, or neither is, the header
+        does not identify a layout and this reports unknown.
+
+        Enumerating the markers instead is what broke this before: the
+        set was ``{0x02, 0x0a}``, drawn from CUDA 12 output, and CUDA 13
+        introduced ``0x04`` for the pre-Blackwell targets.  Unrecognised
+        markers fell through to the legacy branch, so every CUDA 13
+        cubin for sm_75..sm_90a -- A100 and H100 among them -- reported
+        ``sm_4``.  Nothing here carries a list that can fall out of date.
+
+        A plain ``low >= 50`` boundary was the first attempt at that and
+        was wrong in the other direction: it rested on "NVIDIA has never
+        shipped an SM below 50", which Fermi (sm_20) and Kepler (sm_30)
+        both falsify, and it turned every pre-Maxwell cubin into
+        ``unknown``.
+
+        The arch-variant suffix is *not* reliably present in ``e_flags``.
+        CUDA 12 set bit ``0x08`` of the marker for it, but CUDA 13 emits
+        byte-identical flags for sm_120, sm_120a and sm_120f.  So the
+        suffix is read from the ``.note.nv.tkinfo`` note, which records
+        the ``-arch`` the toolkit was invoked with, and is only believed
+        when its SM number agrees with the one in ``e_flags``.  When the
+        note is absent the base architecture is reported: under-specified
+        rather than wrong.
         """
         ei_class, endian, _ = _elf.elf_params(data)
         # e_flags sits at 48 in a 64-bit header and 36 in a 32-bit one.
@@ -176,21 +218,94 @@ class CubinIngestPlugin:
             return 0, ""
 
         low_byte = flags & 0xFF
-        # Blackwell-era format marker is exactly 0x02 (base) or 0x0a
-        # (arch variant).  Legacy layouts hold the SM version itself in
-        # the low byte (which is always >= 0x32 = 50 in practice), so a
-        # strict equality check distinguishes the two without false-
-        # firing on numerically similar legacy values (e.g. sm_90a has
-        # low_byte 0x5a — bit 0x02 is set, but the layout is legacy).
-        if low_byte in (0x02, 0x0A):
-            sm = (flags >> 8) & 0xFF
-            suffix = "a" if low_byte == 0x0A else ""
-            return sm, suffix
-        # Legacy layout: SM in the low byte; arch variant encoded by
-        # bits[15:8] = 0x0d (observed on Hopper sm_90a).
-        sm = low_byte
-        suffix = "a" if ((flags >> 8) & 0xFF) == 0x0D else ""
+        high_byte = (flags >> 8) & 0xFF
+        low_is_sm = _MIN_KNOWN_SM <= low_byte <= _MAX_KNOWN_SM
+        high_is_sm = _MIN_KNOWN_SM <= high_byte <= _MAX_KNOWN_SM
+
+        if low_is_sm and not high_is_sm:
+            sm = low_byte
+            # Legacy arch variant: bits[15:8] == 0x0d (observed on sm_90a).
+            suffix = "a" if high_byte == 0x0D else ""
+        elif high_is_sm and not low_is_sm:
+            sm = high_byte
+            # CUDA 12 marker carried the variant in bit 0x08 (0x0a =
+            # 0x02 | 0x08).  CUDA 13 dropped it; the note below is then
+            # the only source.
+            suffix = "a" if low_byte & 0x08 else ""
+        else:
+            # Either byte could be the version, or neither can.  A corrupt
+            # header reaches here; nothing NVIDIA emits does.  Guessing which
+            # half to believe is how ``sm_4`` happened, so decline instead.
+            logger.debug(
+                "cubin e_flags=0x{:08x} does not identify a layout " "(low=0x{:02x}, high=0x{:02x}); reporting unknown",
+                flags,
+                low_byte,
+                high_byte,
+            )
+            return 0, ""
+
+        if not _MIN_KNOWN_SM <= sm <= _MAX_KNOWN_SM:
+            logger.debug(
+                "cubin e_flags=0x{:08x} yields implausible SM {}; reporting unknown",
+                flags,
+                sm,
+            )
+            return 0, ""
+
+        noted = self._tkinfo_arch(data)
+        if noted is not None:
+            noted_sm, noted_suffix = noted
+            if noted_sm == sm:
+                return sm, noted_suffix
+            logger.debug(
+                "cubin .note.nv.tkinfo says sm_{} but e_flags says sm_{}; trusting e_flags",
+                noted_sm,
+                sm,
+            )
         return sm, suffix
+
+    def _tkinfo_arch(self, data: bytes) -> tuple[int, str] | None:
+        """Read the ``-arch`` the toolkit was invoked with, if recorded.
+
+        ``.note.nv.tkinfo`` holds the compiler command line, which is
+        where ``cuobjdump`` itself recovers ``sm_90a`` from a cubin whose
+        ``e_flags`` are identical to a plain ``sm_90``.  Returns
+        ``(sm, suffix)`` or ``None`` when the note is missing or does not
+        parse -- absence is normal (the note can be stripped), so it is
+        not an error.
+        """
+        try:
+            hdr = _elf.parse_elf_header(data)
+            sections = _elf.parse_section_headers(data, hdr)
+            _elf.resolve_section_names(data, sections, hdr.get("e_shstrndx", 0))
+        except ExtractError:
+            return None
+        for sec in sections:
+            if sec.get("name") != ".note.nv.tkinfo":
+                continue
+            try:
+                blob = _section_bytes(data, sec)
+            except ExtractError:
+                return None
+            marker = b"-arch sm_"
+            i = blob.find(marker)
+            if i == -1:
+                return None
+            j = i + len(marker)
+            digits = ""
+            while j < len(blob) and blob[j : j + 1].isdigit():
+                digits += chr(blob[j])
+                j += 1
+            if not digits:
+                return None
+            suffix = ""
+            if j < len(blob) and blob[j : j + 1] in (b"a", b"f"):
+                suffix = chr(blob[j])
+            try:
+                return int(digits), suffix
+            except ValueError:
+                return None
+        return None
 
     def _parse_nv_info(self, data: bytes, sec: dict[str, Any], endian: str) -> dict[str, Any]:
         """Parse a .nv.info section for kernel metadata attributes.

@@ -26,7 +26,7 @@ from pathlib import Path
 
 from loguru import logger
 
-from gpu_extract._safe import Budget, conflicting_extents, read_slice, unpack_at
+from gpu_extract._safe import MAX_BLOBS_PER_ARTIFACT, Budget, conflicting_extents, input_cost_of, read_slice, unpack_at
 from gpu_extract._sections import pe_names
 from gpu_extract.exceptions import ExtractError, UnsupportedFormatError
 from gpu_extract.plugins.amd_clang_bundle import CLANG_OFFLOAD_MAGIC, AmdClangBundleIngestPlugin
@@ -151,7 +151,7 @@ class PeHostIngestPlugin:
         except MemoryError as exc:
             raise ExtractError(f"PE file {source_path} does not fit in memory") from exc
 
-        budget = Budget(len(raw), what=f"PE {source_path.name}")
+        budget = Budget(len(raw), what=f"PE {source_path.name}", max_blobs=MAX_BLOBS_PER_ARTIFACT)
 
         for sec_name, sec_offset, sec_size in sections:
             # _gpu_sections has already checked this extent against the file's
@@ -188,7 +188,10 @@ class PeHostIngestPlugin:
                 source_path=source_path,
                 section_name=sec_name,
             ):
-                budget.take(len(blob.raw_bytes))
+                budget.take(
+                    len(blob.raw_bytes),
+                    input_cost=input_cost_of(blob.container_metadata, len(blob.raw_bytes)),
+                )
                 yield blob
 
     # ------------------------------------------------------------------

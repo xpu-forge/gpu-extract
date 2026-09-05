@@ -100,10 +100,35 @@ def extract_blobs(
     yourself if the difference matters.
     """
 
+    import stat as _stat
     from pathlib import Path as _Path
 
     path = _Path(path)
-    head = path.open("rb").read(head_bytes)
+
+    # Only regular files. ``open("rb").read()`` on a FIFO blocks until someone
+    # writes to it -- forever, in a directory sweep -- and on a directory or a
+    # broken symlink it raises OSError, which is not an ExtractError and so
+    # ended the caller's sweep instead of skipping the one bad entry. stat()
+    # follows symlinks, so a symlink to a real file still works.
+    try:
+        st = path.stat()
+    except OSError as exc:
+        logger.warning("gpu_extract: cannot stat {}: {}", path, exc)
+        return
+    if not _stat.S_ISREG(st.st_mode):
+        logger.debug("gpu_extract: {} is not a regular file; skipping", path)
+        return
+
+    # A ``with`` block, because the bare ``path.open(...).read(...)`` leaked a
+    # descriptor per file: a sweep of a few thousand artifacts ran the process
+    # out of file handles, and the failure landed on whichever unlucky file
+    # came after the limit rather than on anything actually wrong.
+    try:
+        with path.open("rb") as fh:
+            head = fh.read(head_bytes)
+    except OSError as exc:
+        logger.warning("gpu_extract: cannot read {}: {}", path, exc)
+        return
     for plugin in iter_plugins() if plugins is None else plugins:
         try:
             claimed = plugin.detect(path, head)

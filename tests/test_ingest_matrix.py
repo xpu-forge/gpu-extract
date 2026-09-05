@@ -48,7 +48,9 @@ class IngestCase(NamedTuple):
     expected_archs: tuple[str, ...] = ()
 
 
-_SM = re.compile(r"^sm_\d+$")
+# ``a``/``f`` are arch-*variant* targets (sm_90a, sm_100f), not decoder noise:
+# nvcc emits them and cuobjdump names them, so the shape has to admit them.
+_SM = re.compile(r"^sm_\d+[af]?$")
 _SPIRV = re.compile(r"^spirv$")
 _GFX = re.compile(r"^gfx\d+[a-z]?$")
 _UNKNOWN_ARCH = re.compile(r"^unknown$")
@@ -63,6 +65,30 @@ MATRIX: list[IngestCase] = [
     IngestCase("cubins/warp_reduce_sm89.cubin", "cubin", "nvidia", "cubin", _SM, expected_archs=("sm_89",)),
     IngestCase("cubins/atomic_histogram_sm90.cubin", "cubin", "nvidia", "cubin", _SM, expected_archs=("sm_90",)),
     IngestCase("cubins/dotprod_sm75.cubin", "cubin", "nvidia", "cubin", _SM, expected_archs=("sm_75",)),
+    # CUDA 13 output. Every fixture above it is the older e_flags layout, where
+    # the low byte *is* the SM version -- which is why "read the low byte"
+    # survived here for so long. nvcc 13 marks pre-Blackwell targets with a low
+    # byte of 0x04 and moves the version to bits[15:8], so these six rows above
+    # decoded correctly while every CUDA 13 cubin came back as ``sm_4``.
+    IngestCase("cubins/saxpy_cuda13_sm80.cubin", "cubin", "nvidia", "cubin", _SM, expected_archs=("sm_80",)),
+    IngestCase("cubins/saxpy_cuda13_sm100.cubin", "cubin", "nvidia", "cubin", _SM, expected_archs=("sm_100",)),
+    # sm_90 and sm_90a are byte-identical in e_flags under CUDA 13; the suffix
+    # comes from the .note.nv.tkinfo note, as it does for cuobjdump.
+    IngestCase("cubins/saxpy_cuda13_sm90a.cubin", "cubin", "nvidia", "cubin", _SM, expected_archs=("sm_90a",)),
+    # A CUDA 13 .nv_fatbin section: three containers, eight of the nine ELF
+    # entries zstd-compressed, two of them arch-variant targets. The walk used
+    # to read the container at offset 0 and stop, and the entry parser rejected
+    # a zstd frame for not starting with an ELF magic -- so on real toolkit output
+    # this shape lost nearly all of its entries. Counts match ``cuobjdump -lelf``.
+    IngestCase(
+        "cubins/multiarch_cuda13.fatbin",
+        "fatbin",
+        "nvidia",
+        "fatbin_extracted",
+        _SM,
+        min_blobs=9,
+        expected_archs=("sm_120", "sm_120", "sm_75", "sm_75", "sm_75", "sm_80", "sm_80", "sm_90a", "sm_90a"),
+    ),
     # NVIDIA -- fatbin. Both fixtures are CUDA 12.x output, whose entry header
     # is 64 bytes with sm_version at +28; the +20 slot a CUDA 11.x header uses
     # holds the high half of compressed_size and reads as zero. Reading +20

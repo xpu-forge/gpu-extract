@@ -43,6 +43,12 @@ from loguru import logger
 
 from gpu_extract.types import GPUCodeBlob
 
+# A file is not something to load into memory on the strength of a name or a
+# four-byte magic. ``read_bytes()`` on a 3 GiB sparse file raises
+# ``MemoryError``, which is not an ``ExtractError``, so it escaped
+# ``extract_blobs()`` and ended the caller's directory sweep on the first bad
+# file rather than skipping it.
+_MAX_INPUT_BYTES = 2 * 1024 * 1024 * 1024
 # TensorRT engine magic. The format has gone through several iterations:
 #  - Pre 8.0:  no fixed magic; identified by the ``IBlob`` layout.
 #  - 8.0+:     header starts with ``\xefBE\xadDE`` (the "0xDEADBEEF
@@ -72,6 +78,21 @@ _TENSORRT_EXTENSIONS: set[str] = {".engine", ".plan", ".trt"}
 # header (16 bytes) or claiming to be larger than the file on disk.
 _MIN_REASONABLE_SIZE = 32
 _MAX_HEADER_SCAN = 4096
+
+
+def _looks_like_text(data: bytes) -> bool:
+    """True when *data* reads as text rather than a serialised engine.
+
+    The magic check alone let a release-notes file through, because its first
+    four bytes happened to be the magic and the plugin then scraped an
+    ``sm_90`` out of the prose. An engine is compiled data; text is not.
+    """
+
+    window = data[:4096]
+    if not window:
+        return True
+    printable = sum(1 for b in window if 0x20 <= b < 0x7F or b in (0x09, 0x0A, 0x0D))
+    return printable / len(window) > 0.90
 
 
 class TensorRTIngestPlugin:
@@ -105,13 +126,25 @@ class TensorRTIngestPlugin:
 
         if len(content_head) < _MIN_REASONABLE_SIZE:
             return False
-        return any(content_head.startswith(magic) for magic in _KNOWN_MAGICS)
+        if not any(content_head.startswith(magic) for magic in _KNOWN_MAGICS):
+            return False
+        # A four-byte magic is not enough on its own: a plain text file opening
+        # with "ftrt" was claimed, and its target_arch scraped out of the prose.
+        # An engine is a serialised binary blob, so require that what follows
+        # the magic is not text.
+        return not _looks_like_text(content_head)
 
     def extract(self, source_path: Path) -> Iterator[GPUCodeBlob]:
         try:
+            if source_path.stat().st_size > _MAX_INPUT_BYTES:
+                logger.warning("tensorrt: {} is past the {}-byte cap", source_path, _MAX_INPUT_BYTES)
+                return
             data = source_path.read_bytes()
         except OSError as exc:
             logger.warning("tensorrt: read failed for {}: {}", source_path, exc)
+            return
+        except MemoryError as exc:
+            logger.warning("tensorrt: {} did not fit in memory: {}", source_path, exc)
             return
 
         if len(data) < _MIN_REASONABLE_SIZE:
@@ -119,6 +152,17 @@ class TensorRTIngestPlugin:
                 "tensorrt: {} too small to be a real engine ({} bytes)",
                 source_path,
                 len(data),
+            )
+            return
+
+        # detect() applies this test to the 1 KiB head it is handed. A file
+        # that is binary for a kilobyte and prose thereafter passed it, and the
+        # header parser then scraped an ``sm_`` out of the prose and reported
+        # it as the engine's target. Re-run it on the whole buffer.
+        if _looks_like_text(data):
+            logger.warning(
+                "tensorrt: {} reads as text rather than a serialised engine; no blob emitted",
+                source_path,
             )
             return
 

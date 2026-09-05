@@ -16,7 +16,7 @@ from pathlib import Path
 
 from loguru import logger
 
-from gpu_extract._safe import Budget, u16, u32, u64
+from gpu_extract._safe import MAX_BLOBS_PER_ARTIFACT, MAX_BLOBS_PER_CONTAINER, Budget, u16, u32, u64
 from gpu_extract.exceptions import ExtractError
 from gpu_extract.types import GPUCodeBlob
 
@@ -47,6 +47,39 @@ MAX_ELF_PREFIX_BYTES = 16
 # magic.  ``host_elf``, ``pe_host``, ``macho_host``, ``gsp`` and ``falcon``
 # already refuse rather than die; this one used to read whatever it was given.
 _MAX_FATBIN_BYTES = 2 * 1024 * 1024 * 1024
+
+# Zstandard frame magic.  Every ELF entry in a CUDA 13 fatbin is a zstd frame;
+# see ``_decompress_payload``.
+ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
+
+# Little-endian encoding of FATBIN_MAGIC, for scanning.
+_FATBIN_MAGIC_LE = FATBIN_MAGIC.to_bytes(4, "little")
+
+# Bit 0x08 of the entry flags word (+0x18) marks a compressed payload.
+FATBIN_FLAG_COMPRESSED = 0x08
+
+# Bit 0x100000 of the entry word at +0x28 marks an arch-*variant* target
+# (``sm_90a`` rather than ``sm_90``).  The variant is not recoverable from the
+# cubin's own ``e_flags`` under CUDA 13 -- sm_90 and sm_90a are byte-identical
+# there -- so without this the fatbin path labels every arch-variant cubin as
+# its base architecture.  Checked against ``cuobjdump -lelf``
+# on the committed fixtures.
+FATBIN_ENTRY_VARIANT_OFFSET = 0x28
+FATBIN_FLAG_ARCH_VARIANT = 0x100000
+
+# How many zstd frames one entry may hold.  An entry normally holds
+# exactly one; the bound is a runaway guard.
+_MAX_ZSTD_FRAMES_PER_ENTRY = 64
+
+# Ceiling on a single decompressed entry.  A fatbin entry is one cubin for one
+# architecture, normally a few MiB.  The
+# cap is what stops a crafted 600-byte zstd frame from expanding to gigabytes,
+# so it is enforced by the decompressor rather than checked afterwards.
+_MAX_DECOMPRESSED_ENTRY_BYTES = 256 * 1024 * 1024
+
+# Ceiling on containers in one .nv_fatbin section.  A real section holds
+# far fewer; this is a runaway guard, not a real limit.
+_MAX_FATBIN_CONTAINERS = 100_000
 
 
 class FatbinIngestPlugin:
@@ -112,74 +145,250 @@ class FatbinIngestPlugin:
             logger.warning("Fatbin data too short ({} bytes)", len(data))
             return
 
-        magic = u32(data, 0, "<", "fatbin magic")
-        version = u16(data, 4, "<", "fatbin version")
-        header_size = u16(data, 6, "<", "fatbin header size")
-        if magic != FATBIN_MAGIC:
-            logger.warning(
-                "Fatbin magic mismatch: expected 0x{:08X}, got 0x{:08X}",
-                FATBIN_MAGIC,
-                magic,
-            )
-            return
+        # A ``.nv_fatbin`` section holds a *sequence* of fatbin containers, not
+        # one.  This used to walk only the container at offset 0 and stop, so a
+        # host binary reported the architectures in its first container
+        # and silently dropped the rest, however many containers followed.
+        # Nothing in the output said anything was missing.
+        budget = Budget(
+            len(data),
+            what=f"fatbin {source_path.name}",
+            max_blobs=MAX_BLOBS_PER_ARTIFACT,
+        )
+        base = 0
+        entry_index = 0
+        containers = 0
 
-        total_size = u64(data, 8, "<", "fatbin total size")
+        while base + 16 <= len(data):
+            span = self._container_span(data, base)
+            if span is None:
+                break
+            containers += 1
+            if containers > _MAX_FATBIN_CONTAINERS:
+                logger.warning(
+                    "Fatbin {} declares more than {} containers; stopping",
+                    source_path.name,
+                    _MAX_FATBIN_CONTAINERS,
+                )
+                break
+            header_size, total_size = span
+            entries_end = min(len(data), base + header_size + total_size)
+            # The artifact budget above spans every container in the section.
+            # A single container is bounded far more tightly -- it is not expected to
+            # hold more than a few hundred entries -- and
+            # that tight bound is what refuses a small crafted container, so it
+            # is enforced separately rather than folded into the artifact cap.
+            blobs_this_container = 0
+
+            pos = base + header_size
+            while pos < entries_end:
+                # Counted whether or not the entry is worth anything: a
+                # container that names tens of thousands of entries it will
+                # skip is not a real artifact, and the walk should not be free.
+                budget.step()
+
+                # Work out the stride BEFORE deciding what to do with the
+                # entry.  A header_size of zero means a zero stride, and a zero
+                # stride is an infinite loop: a 40-byte file that parses as one
+                # valid entry would emit that entry forever.  The guard used to
+                # live only on the failure path -- exactly the path such a file
+                # does not take.
+                entry_header_size, payload_size = self._entry_sizes(data, pos)
+                if entry_header_size == 0:
+                    logger.debug("Cannot determine entry size at offset {}, stopping", pos)
+                    break
+
+                blob = self._parse_entry(
+                    data,
+                    pos,
+                    entry_index,
+                    source_path=source_path,
+                    extraction_prefix=extraction_prefix,
+                    extraction_method=extraction_method,
+                    container_index=containers - 1,
+                )
+                if blob is not None:
+                    blobs_this_container += 1
+                    if blobs_this_container > MAX_BLOBS_PER_CONTAINER:
+                        raise ExtractError(
+                            f"fatbin {source_path.name}: container {containers - 1} "
+                            f"would emit more than {MAX_BLOBS_PER_CONTAINER} blobs"
+                        )
+                    # Charge the ratio budget with the bytes actually read out
+                    # of the container, not the inflated size: a zstd entry
+                    # can legitimately expand a hundredfold, and charging that
+                    # against an 8x ratio rejects legitimate input.
+                    budget.take(
+                        len(blob.raw_bytes),
+                        input_cost=min(entry_header_size + payload_size, len(blob.raw_bytes)),
+                    )
+                    entry_index += 1
+                    yield blob
+
+                next_pos = pos + entry_header_size + payload_size
+                if next_pos <= pos:
+                    # Belt and braces: nothing above should be able to produce
+                    # this, but the cost of being wrong here is a hang rather
+                    # than a bad decode, so refuse to not make progress.
+                    logger.debug("Entry at offset {} does not advance, stopping", pos)
+                    break
+                pos = next_pos
+
+            next_base = base + header_size + total_size
+            if next_base <= base:
+                break
+            base = next_base
+
+            # Containers sit nose to tail, but tolerate padding between them
+            # rather than abandoning the whole tail of the section.
+            if data[base : base + 4] != _FATBIN_MAGIC_LE:
+                nxt = data.find(_FATBIN_MAGIC_LE, base)
+                if nxt == -1:
+                    break
+                logger.debug(
+                    "Fatbin {}: skipping {} byte(s) between containers",
+                    source_path.name,
+                    nxt - base,
+                )
+                base = nxt
 
         logger.debug(
-            "Fatbin header: version={}, header_size={}, total_size={}",
+            "Fatbin {}: {} container(s), {} blob(s)",
+            source_path.name,
+            containers,
+            entry_index,
+        )
+
+    def _container_span(self, data: bytes, base: int) -> tuple[int, int] | None:
+        """Validate the container header at *base*; return ``(header_size,
+        total_size)`` or ``None`` when it is not a container.
+        """
+        if base + 16 > len(data):
+            return None
+        magic = u32(data, base, "<", "fatbin magic")
+        if magic != FATBIN_MAGIC:
+            if base == 0:
+                logger.warning(
+                    "Fatbin magic mismatch: expected 0x{:08X}, got 0x{:08X}",
+                    FATBIN_MAGIC,
+                    magic,
+                )
+            return None
+        version = u16(data, base + 4, "<", "fatbin version")
+        header_size = u16(data, base + 6, "<", "fatbin header size")
+        total_size = u64(data, base + 8, "<", "fatbin total size")
+        # A header that does not cover its own fields, or a span that does not
+        # advance, would make the container loop spin.
+        if header_size < 16:
+            logger.debug("Fatbin container at {} declares header_size={}", base, header_size)
+            return None
+        if header_size + total_size <= 0:
+            return None
+        logger.debug(
+            "Fatbin container at {}: version={}, header_size={}, total_size={}",
+            base,
             version,
             header_size,
             total_size,
         )
+        return header_size, total_size
 
-        # A fatbin's entries are laid out nose to tail -- the walk advances by
-        # header + payload -- so no two payloads can name the same bytes, and
-        # a region ledger would never fire here.  What a crafted fatbin *can*
-        # do is describe one entry per few dozen bytes, so the bounds that
-        # bite are the entry count and the blob count.
-        budget = Budget(len(data), what=f"fatbin {source_path.name}")
+    def _decompress_payload(self, payload: bytes, entry_index: int, declared: int) -> bytes | None:
+        """Inflate a zstd-framed entry payload, or ``None`` if it cannot be.
 
-        # Walk entries after the container header
-        pos = header_size
-        entry_index = 0
-
-        while pos < len(data) and pos < header_size + total_size:
-            # Counted whether or not the entry is worth anything: a container
-            # that names tens of thousands of entries it will skip is not a
-            # real artifact, and the walk should not be free.
-            budget.step()
-
-            # Work out the stride BEFORE deciding what to do with the entry. A
-            # header_size of zero means the stride is zero, and a zero stride is
-            # an infinite loop: a 40-byte file that parses as one valid entry
-            # will emit that entry forever. The guard used to live only on the
-            # failure path, which is exactly the path such a file does not take.
-            entry_header_size, payload_size = self._entry_sizes(data, pos)
-            if entry_header_size == 0:
-                logger.debug("Cannot determine entry size at offset {}, stopping", pos)
-                break
-
-            blob = self._parse_entry(
-                data,
-                pos,
+        *declared* is the uncompressed size the entry header records at
+        ``+0x38``, or 0 when the header is too short to hold one.  It is used
+        as a cross-check, never as the allocation size -- a crafted header can
+        declare anything, so the ceiling handed to the decompressor is
+        ``_MAX_DECOMPRESSED_ENTRY_BYTES`` and the declared value is only
+        compared against what actually came out.
+        """
+        try:
+            import zstandard
+        except ImportError:
+            logger.warning(
+                "Fatbin entry {} is zstd-compressed but the 'zstandard' package "
+                "is not installed; install gpu-extract's dependencies to read "
+                "CUDA 13 fatbins",
                 entry_index,
-                source_path=source_path,
-                extraction_prefix=extraction_prefix,
-                extraction_method=extraction_method,
             )
-            if blob is not None:
-                budget.take(len(blob.raw_bytes))
-                entry_index += 1
-                yield blob
+            return None
 
-            next_pos = pos + entry_header_size + payload_size
-            if next_pos <= pos:
-                # Belt and braces: nothing below should be able to produce this,
-                # but the cost of being wrong here is a hang rather than a bad
-                # decode, so refuse to not make progress.
-                logger.debug("Entry at offset {} does not advance, stopping", pos)
+        limit = _MAX_DECOMPRESSED_ENTRY_BYTES
+        # Decompress frame by frame, continuing only while what is left is
+        # itself a frame.
+        #
+        # Two wrong ways to do this, both tried:  ``decompress()`` stops after
+        # the first frame and silently returns a prefix -- and a truncated
+        # cubin still starts with an ELF magic, so it passes the validation
+        # below and is emitted as though whole.  ``stream_reader(
+        # read_across_frames=True)`` reads past the frame into the entry's
+        # alignment padding and dies on "unknown frame descriptor", which
+        # rejected 7 of the 9 entries in the committed fixture.  The payload
+        # size in the header is *padded*, so trailing non-frame bytes are
+        # normal and must be left alone.
+        chunks: list[bytes] = []
+        produced = 0
+        remaining = payload
+        frames = 0
+        while remaining[:4] == ZSTD_MAGIC:
+            frames += 1
+            if frames > _MAX_ZSTD_FRAMES_PER_ENTRY:
+                logger.warning(
+                    "Fatbin entry {} holds more than {} zstd frames; skipping",
+                    entry_index,
+                    _MAX_ZSTD_FRAMES_PER_ENTRY,
+                )
+                return None
+            try:
+                decompressor = zstandard.ZstdDecompressor().decompressobj()
+                chunk = decompressor.decompress(remaining)
+            except zstandard.ZstdError as exc:
+                logger.warning("Fatbin entry {} zstd payload did not decompress: {}", entry_index, exc)
+                return None
+            except MemoryError:
+                # Not an ExtractError, so it would escape extract_blobs() and
+                # end the caller's sweep rather than skipping one bad entry.
+                logger.warning("Fatbin entry {} ran out of memory during decompression", entry_index)
+                return None
+            produced += len(chunk)
+            if produced > limit:
+                logger.warning(
+                    "Fatbin entry {} inflates past the {}-byte ceiling; skipping",
+                    entry_index,
+                    limit,
+                )
+                return None
+            chunks.append(chunk)
+            leftover = decompressor.unused_data
+            # Refuse to not make progress: a frame that consumes nothing would
+            # spin here forever.
+            if len(leftover) >= len(remaining):
                 break
-            pos = next_pos
+            remaining = leftover
+
+        if not chunks:
+            logger.warning("Fatbin entry {} zstd payload held no frame", entry_index)
+            return None
+        out = b"".join(chunks)
+
+        if declared and declared != len(out):
+            # The header and the frame disagree about the same number.  Trust
+            # neither: this is the shape a doctored entry takes.
+            logger.warning(
+                "Fatbin entry {} declares {} uncompressed bytes but produced {}; skipping",
+                entry_index,
+                declared,
+                len(out),
+            )
+            return None
+        logger.debug(
+            "Fatbin entry {}: inflated {} -> {} bytes",
+            entry_index,
+            len(payload),
+            len(out),
+        )
+        return out
 
     def _entry_sizes(self, data: bytes, pos: int) -> tuple[int, int]:
         """Return (entry_header_size, payload_size) for the entry at *pos*.
@@ -214,6 +423,7 @@ class FatbinIngestPlugin:
         source_path: Path,
         extraction_prefix: list[str],
         extraction_method: str | None = None,
+        container_index: int = 0,
     ) -> GPUCodeBlob | None:
         """Parse a single fatbin entry.  Returns ``None`` for PTX or invalid."""
         if pos + 24 > len(data):
@@ -231,9 +441,19 @@ class FatbinIngestPlugin:
         #     reads as 0, which silently mislabels every CUDA 12.x
         #     cubin as "sm_0").
         sm_version = 0
+        arch_suffix = ""
         if entry_header_size >= 32 and pos + entry_header_size <= len(data):
             sm_field_off = 28 if entry_header_size >= 64 else 20
             sm_version = u32(data, pos + sm_field_off, "<", f"fatbin entry {entry_index} sm version")
+            if entry_header_size >= FATBIN_ENTRY_VARIANT_OFFSET + 8:
+                variant_word = u64(
+                    data,
+                    pos + FATBIN_ENTRY_VARIANT_OFFSET,
+                    "<",
+                    f"fatbin entry {entry_index} target flags",
+                )
+                if variant_word & FATBIN_FLAG_ARCH_VARIANT:
+                    arch_suffix = "a"
 
         logger.debug(
             "Fatbin entry {}: kind={}, header_size={}, payload_size={}, sm={}",
@@ -279,10 +499,28 @@ class FatbinIngestPlugin:
 
         payload = data[payload_start:payload_end]
 
-        # Validate it looks like an ELF.  CUDA 12.x prepends a single
-        # ``0xa2`` framing byte before the ELF magic in every entry
-        # (regardless of whether the entry is compressed); skip up to a
-        # small leading prefix when locating the ELF header.
+        compressed = False
+        if payload[:4] == ZSTD_MAGIC:
+            # Every ELF entry in a CUDA 13 fatbin is a zstd frame.  This code
+            # only ever looked for an ELF header, found none, and dropped the
+            # entry with a warning nobody reads, so every compressed entry was
+            # lost.
+            declared = 0
+            if entry_header_size >= 64 and pos + 64 <= len(data):
+                declared = u64(data, pos + 0x38, "<", f"fatbin entry {entry_index} uncompressed size")
+            decompressed = self._decompress_payload(payload, entry_index, declared)
+            if decompressed is None:
+                return None
+            payload = decompressed
+            compressed = True
+
+        # Validate it looks like an ELF.  Some entries carry a short prefix
+        # before the ELF header; skip up to a small bound when locating it.
+        #
+        # This used to assert that "CUDA 12.x prepends a single 0xa2 framing
+        # byte before the ELF magic in every entry".  Nothing supports that.
+        # The prefix scan is worth keeping as tolerance, but the
+        # claim about what it is tolerating was invented.
         if payload[:4] != ELF_MAGIC:
             elf_start = payload[:MAX_ELF_PREFIX_BYTES].find(ELF_MAGIC)
             if elf_start > 0:
@@ -300,8 +538,11 @@ class FatbinIngestPlugin:
                 )
                 return None
 
-        target_arch = f"sm_{sm_version}" if sm_version else "unknown"
-        extraction_path = extraction_prefix + [f"entry_{entry_index}_{target_arch}"]
+        target_arch = f"sm_{sm_version}{arch_suffix}" if sm_version else "unknown"
+        # Include the container: entry numbering is global across the section,
+        # but the pairing is what lets a caller map a blob back to cuobjdump's
+        # per-container listing.
+        extraction_path = extraction_prefix + [f"container_{container_index}_entry_{entry_index}_{target_arch}"]
 
         return GPUCodeBlob.from_bytes(
             payload,
@@ -315,9 +556,12 @@ class FatbinIngestPlugin:
             # this", and three provenances collapsing to "fatbin" made that false.
             extraction_method=extraction_method or self.name,
             container_metadata={
+                "fatbin_container_index": container_index,
                 "fatbin_entry_index": entry_index,
+                "fatbin_compressed": compressed,
                 "fatbin_kind": kind,
                 "fatbin_sm_version": sm_version,
+                "fatbin_arch_variant": bool(arch_suffix),
                 "fatbin_entry_header_size": entry_header_size,
                 "fatbin_payload_size": int(payload_size),
             },

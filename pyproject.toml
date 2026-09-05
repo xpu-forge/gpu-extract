@@ -53,6 +53,10 @@ dependencies = [
     # Without it the arch falls back to ELF e_flags, which reports gfx940 as
     # gfx1101 -- a wrong answer rather than a missing one, so it is required.
     "msgpack>=1.0",
+    # Every ELF entry in a CUDA 13 fatbin is a zstd frame. Without it the
+    # NVIDIA path drops every compressed entry, which in current toolkit
+    # output is nearly all of them, so it is required rather than an extra.
+    "zstandard>=0.21",
 ]
 
 [project.optional-dependencies]

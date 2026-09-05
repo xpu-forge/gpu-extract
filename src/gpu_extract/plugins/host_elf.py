@@ -34,7 +34,7 @@ from typing import Any
 from loguru import logger
 
 from gpu_extract import _elf
-from gpu_extract._safe import Budget, conflicting_extents, read_slice, u16, u64
+from gpu_extract._safe import MAX_BLOBS_PER_ARTIFACT, Budget, conflicting_extents, input_cost_of, read_slice, u16, u64
 from gpu_extract._sections import elf_names
 from gpu_extract.exceptions import ExtractError
 from gpu_extract.plugins.amd_clang_bundle import CLANG_OFFLOAD_MAGIC, AmdClangBundleIngestPlugin
@@ -359,7 +359,11 @@ class HostElfIngestPlugin:
         except MemoryError as exc:
             raise ExtractError(f"Host ELF {source_path} does not fit in memory") from exc
 
-        budget = Budget(len(raw), what=f"host ELF {source_path.name}")
+        budget = Budget(
+            len(raw),
+            what=f"host ELF {source_path.name}",
+            max_blobs=MAX_BLOBS_PER_ARTIFACT,
+        )
 
         for sec_name, sec_offset, sec_size in gpu_sections:
             logger.debug(
@@ -391,7 +395,10 @@ class HostElfIngestPlugin:
                 source_path=source_path,
                 section_name=sec_name,
             ):
-                budget.take(len(blob.raw_bytes))
+                budget.take(
+                    len(blob.raw_bytes),
+                    input_cost=input_cost_of(blob.container_metadata, len(blob.raw_bytes)),
+                )
                 yield blob
 
     # ------------------------------------------------------------------

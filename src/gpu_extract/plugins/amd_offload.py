@@ -69,6 +69,17 @@ STB_GLOBAL = 1
 # second per few megabytes; real sections hold a handful of code objects.
 _MAX_EMBEDDED_ELF_CANDIDATES = 100_000
 
+# How many section headers one embedded-ELF candidate may be sized from.
+#
+# ``e_shnum`` is a 16-bit field read straight out of candidate bytes, so it can
+# claim 65,535 sections -- and the sizing loop below runs once per ELF magic in
+# the section, up to _MAX_EMBEDDED_ELF_CANDIDATES of them.  That product is
+# quadratic in the input: a 4 MB host binary whose GPU section is a field of
+# ELF magics measured at roughly 90 minutes.  Real AMD code objects carry a few
+# dozen sections; 1,024 is far above anything in the corpus and turns the
+# product back into something linear enough to walk.
+_MAX_EMBEDDED_SECTIONS = 1024
+
 # A clang offload bundle puts its magic at the very start of the section.
 # Bounding the search keeps a large section from being rescanned for it.
 _BUNDLE_MAGIC_SEARCH_BYTES = 4096
@@ -350,9 +361,20 @@ class AmdOffloadIngestPlugin:
     def extract(self, source_path: Path) -> Iterator[GPUCodeBlob]:
         """Read a file and yield GPUCodeBlob instances for AMD GPU code."""
         try:
+            size = source_path.stat().st_size
+        except OSError as exc:
+            raise ExtractError(f"Failed to stat AMD file {source_path}: {exc}") from exc
+        if size > _MAX_HOST_ELF_BYTES:
+            # The same bound detect() applies. It was a second constant with
+            # the same value, which is how two bounds meant to be one drift
+            # apart later.
+            raise ExtractError(f"AMD file {source_path} is {size} bytes, past the {_MAX_HOST_ELF_BYTES}-byte cap")
+        try:
             raw = source_path.read_bytes()
         except OSError as exc:
             raise ExtractError(f"Failed to read AMD file {source_path}: {exc}") from exc
+        except MemoryError as exc:
+            raise ExtractError(f"AMD file {source_path} did not fit in memory: {exc}") from exc
 
         if len(raw) < 20:
             raise ExtractError(f"File too small to be a valid AMD binary: {source_path}")
@@ -550,11 +572,25 @@ class AmdOffloadIngestPlugin:
             # No section headers; try to use a reasonable default size
             return min(avail, 4096)
 
+        # A section header table that starts past the end of what is available
+        # is not a table, and nothing can be sized from it.  Checking here also
+        # keeps the loop below from being entered at all for such a candidate.
+        if e_shoff >= avail:
+            return None
+
         # The ELF extends at least to the end of the section header table
         elf_end = e_shoff + e_shentsize * e_shnum
 
         # Also check section data extents
-        for i in range(e_shnum):
+        n_sections = min(e_shnum, _MAX_EMBEDDED_SECTIONS)
+        if e_shnum > _MAX_EMBEDDED_SECTIONS:
+            logger.debug(
+                "Embedded ELF at {} claims {} sections; sizing from the first {}",
+                offset,
+                e_shnum,
+                _MAX_EMBEDDED_SECTIONS,
+            )
+        for i in range(n_sections):
             sh_off_pos = e_shoff + i * e_shentsize
             if sh_off_pos + e_shentsize > avail:
                 break
@@ -567,6 +603,22 @@ class AmdOffloadIngestPlugin:
                     sh_size = u32(data, offset + sh_off_pos + 20, endian, "embedded section size")
             except ExtractError:
                 break
+            # An extent that runs past what is actually there is not evidence
+            # about how long this ELF is -- it is a lie, and letting it set
+            # elf_end hands the candidate the whole rest of the host section.
+            # The result was clamped to ``avail`` afterwards, which made the
+            # length safe but not right.  Three other readers in this file were
+            # hardened against exactly this and this one was missed.
+            if sh_offset > avail or sh_size > avail - sh_offset:
+                logger.debug(
+                    "Embedded ELF at {} section {} claims [{}, +{}) past the {} bytes available; ignoring",
+                    offset,
+                    i,
+                    sh_offset,
+                    sh_size,
+                    avail,
+                )
+                continue
             section_end = sh_offset + sh_size
             if section_end > elf_end:
                 elf_end = section_end

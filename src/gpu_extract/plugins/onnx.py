@@ -41,6 +41,12 @@ from loguru import logger
 
 from gpu_extract.types import GPUCodeBlob
 
+# A file is not something to load into memory on the strength of a name or a
+# four-byte magic. ``read_bytes()`` on a 3 GiB sparse file raises
+# ``MemoryError``, which is not an ``ExtractError``, so it escaped
+# ``extract_blobs()`` and ended the caller's directory sweep on the first bad
+# file rather than skipping it.
+_MAX_INPUT_BYTES = 2 * 1024 * 1024 * 1024
 _ONNX_EXTENSIONS: set[str] = {".onnx"}
 
 # Sane caps. Real ONNX models in production range from 1 MB (MobileNet)
@@ -105,9 +111,15 @@ class OnnxIngestPlugin:
 
     def extract(self, source_path: Path) -> Iterator[GPUCodeBlob]:
         try:
+            if source_path.stat().st_size > _MAX_INPUT_BYTES:
+                logger.warning("onnx: {} is past the {}-byte cap", source_path, _MAX_INPUT_BYTES)
+                return
             raw = source_path.read_bytes()
         except OSError as exc:
             logger.warning("onnx: read failed for {}: {}", source_path, exc)
+            return
+        except MemoryError as exc:
+            logger.warning("onnx: {} did not fit in memory: {}", source_path, exc)
             return
 
         if len(raw) < _MIN_REASONABLE_SIZE:

@@ -591,9 +591,22 @@ def test_falcon_refuses_a_file_over_the_ceiling(tmp_path: Path) -> None:
     assert "ceiling" in text
 
 
+def _plausible_firmware(size: int = 8192) -> bytes:
+    """Bytes that could be compiled microcontroller code.
+
+    These tests are about what the blob is *labelled*, not about detection, and
+    they used ``b"\x00" * 8192`` as a stand-in payload.  That stopped working
+    when the plugin learned to refuse input that is demonstrably not firmware
+    -- a run of zeros being the clearest case, and one it used to claim as
+    ``fuc5``.  The payload needs to be plausible for the labelling assertions
+    to be reached; deterministic so the test does not flake.
+    """
+    return bytes((i * 37 + (i >> 3) * 11) & 0xFF for i in range(size))
+
+
 def test_falcon_still_extracts_a_normal_blob(tmp_path: Path) -> None:
     path = tmp_path / "gsp_ga102.bin"
-    path.write_bytes(b"\x00" * 8192)
+    path.write_bytes(_plausible_firmware())
     blob = next(iter(FalconIngestPlugin().extract(path)))
     assert blob.container_format == "falcon_fuc_raw"
     assert blob.target_arch == "fuc5"
@@ -642,7 +655,7 @@ def test_falcon_blob_names_the_plugin_and_the_silicon_vendor(tmp_path: Path) -> 
     """Falcon is a microcontroller on NVIDIA silicon; the core it is stays in
     ``container_format`` / ``target_arch``, which already carry it."""
     path = tmp_path / "gsp_ga102.bin"
-    path.write_bytes(b"\x00" * 8192)
+    path.write_bytes(_plausible_firmware())
     blob = next(iter(FalconIngestPlugin().extract(path)))
     assert blob.vendor == "nvidia"
     assert blob.extraction_method == FalconIngestPlugin.name
