@@ -62,7 +62,7 @@ jobs:
           import gpu_extract, sys
           ps = gpu_extract.iter_plugins()
           print(f'{len(ps)} plugins loaded from entry points')
-          sys.exit(0 if len(ps) >= 18 else 1)
+          sys.exit(0 if len(ps) >= 19 else 1)
           "
 
   security:
@@ -133,6 +133,6 @@ jobs:
           python -c "
           import gpu_extract
           ps = gpu_extract.iter_plugins()
-          assert len(ps) >= 18, f'only {len(ps)} plugins discovered from the wheel'
+          assert len(ps) >= 19, f'only {len(ps)} plugins discovered from the wheel'
           print(f'wheel OK: {len(ps)} plugins')
           "

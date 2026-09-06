@@ -89,6 +89,19 @@ MATRIX: list[IngestCase] = [
         min_blobs=9,
         expected_archs=("sm_120", "sm_120", "sm_75", "sm_75", "sm_75", "sm_80", "sm_80", "sm_90a", "sm_90a"),
     ),
+    # A static archive: two relocatable objects, each with its own compressed
+    # multi-arch .nv_fatbin. Only shared objects used to be opened -- a static
+    # archive came back empty, with nothing saying the format was simply
+    # unsupported. Counts match ``cuobjdump -lelf``.
+    IngestCase(
+        "cubins/multiarch_cuda13.a",
+        "ar_archive",
+        "nvidia",
+        "fatbin_extracted",
+        _SM,
+        min_blobs=6,
+        expected_archs=("sm_75", "sm_75", "sm_80", "sm_80", "sm_90a", "sm_90a"),
+    ),
     # NVIDIA -- fatbin. Both fixtures are CUDA 12.x output, whose entry header
     # is 64 bytes with sm_version at +28; the +20 slot a CUDA 11.x header uses
     # holds the high half of compressed_size and reads as zero. Reading +20

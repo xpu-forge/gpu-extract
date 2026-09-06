@@ -235,8 +235,8 @@ _MAX_HOST_ELF_BYTES = 2 * 1024 * 1024 * 1024
 _PLUGIN_NAME = "host_elf"
 
 
-def _restamp(blob: GPUCodeBlob, delegate: str) -> GPUCodeBlob:
-    """Name this plugin as the blob's producer, and the delegate as a variant.
+def _restamp(blob: GPUCodeBlob, delegate: str, producer: str = _PLUGIN_NAME) -> GPUCodeBlob:
+    """Name the producing plugin on the blob, and the delegate as a variant.
 
     ``extraction_method`` is documented as "plugin that produced this", and a
     caller reads it to know which plugin to point at the file again.  The
@@ -245,8 +245,14 @@ def _restamp(blob: GPUCodeBlob, delegate: str) -> GPUCodeBlob:
     binary it was named against.  Which parser did the inner work is still
     worth knowing, so it moves to ``container_metadata`` with the rest of the
     provenance.
+
+    *producer* is that plugin.  It is not always this one: an object inside an
+    ``ar`` archive is walked by this module's section reader on
+    :mod:`~gpu_extract.plugins.ar_archive`'s behalf, and stamping ``host_elf``
+    there would point a caller at a plugin that does not detect a ``.a`` --
+    the same falsehood this function exists to prevent, one level further out.
     """
-    blob.extraction_method = _PLUGIN_NAME
+    blob.extraction_method = producer
     blob.container_metadata = dict(blob.container_metadata)
     blob.container_metadata["extraction_variant"] = delegate
     return blob
@@ -401,6 +407,62 @@ class HostElfIngestPlugin:
                 )
                 yield blob
 
+    def extract_from_bytes(
+        self,
+        data: bytes,
+        *,
+        source_path: Path,
+        extraction_prefix_head: tuple[str, ...] = (),
+        budget: Budget | None = None,
+        producer: str = _PLUGIN_NAME,
+    ) -> Iterator[GPUCodeBlob]:
+        """Yield the GPU blobs in an ELF image already held in memory.
+
+        :meth:`extract` reads the section table straight off disk, which is
+        right for a file.  An object inside an ``ar`` archive is not a file --
+        it is a run of bytes in the middle of one -- and the alternative to
+        this was for the archive reader to grow its own copy of the section
+        walk.  Three host formats already share one rule here precisely
+        because separate copies drift; a fourth would undo that.
+
+        *budget* lets the caller account across a whole archive instead of
+        per member, so a thousand small objects cannot each get a fresh
+        allowance.
+        """
+        try:
+            hdr = _elf.parse_elf_header(data)
+            sections = _elf.parse_section_headers(data, hdr)
+            _elf.resolve_section_names(data, sections, hdr.get("e_shstrndx", 0))
+        except ExtractError as exc:
+            logger.warning("host_elf: unreadable section table in {}: {}", source_path, exc)
+            return
+
+        for sec_name, sec_offset, sec_size in _usable_gpu_sections(source_path, hdr, sections, len(data)):
+            try:
+                sec_data = read_slice(
+                    data,
+                    sec_offset,
+                    sec_size,
+                    f"host_elf: {source_path.name} section {sec_name!r}",
+                )
+            except ExtractError as exc:
+                logger.warning("host_elf: {}; skipping the section", exc)
+                continue
+
+            for blob in self._dispatch_section_payload(
+                sec_data,
+                source_path=source_path,
+                section_name=sec_name,
+                extraction_prefix_head=extraction_prefix_head,
+                producer=producer,
+            ):
+                if budget is not None:
+                    budget.take(
+                        len(blob.raw_bytes),
+                        input_cost=input_cost_of(blob.container_metadata, len(blob.raw_bytes)),
+                    )
+                yield blob
+
     # ------------------------------------------------------------------
     # Internal helpers
     # ------------------------------------------------------------------
@@ -450,6 +512,8 @@ class HostElfIngestPlugin:
         *,
         source_path: Path,
         section_name: str,
+        extraction_prefix_head: tuple[str, ...] = (),
+        producer: str = _PLUGIN_NAME,
     ) -> Iterator[GPUCodeBlob]:
         """Hand a GPU section's payload to the parser that owns its format.
 
@@ -463,18 +527,19 @@ class HostElfIngestPlugin:
             sec_data,
             source_path=source_path,
             section_name=section_name,
+            extraction_prefix_head=extraction_prefix_head,
         ):
-            yield _restamp(blob, "fatbin")
+            yield _restamp(blob, "fatbin", producer)
 
         bundle_off = sec_data.find(CLANG_OFFLOAD_MAGIC)
         if bundle_off != -1:
             for blob in self._clang_bundle_plugin.extract_from_bytes(
                 sec_data[bundle_off:],
                 source_path=source_path,
-                extraction_prefix=[source_path.name, section_name],
+                extraction_prefix=[source_path.name, *extraction_prefix_head, section_name],
             ):
                 yield _enrich_amd_code_object(
-                    _restamp(blob, "amd_clang_bundle"),
+                    _restamp(blob, "amd_clang_bundle", producer),
                     section_name=section_name,
                     section_offset=bundle_off,
                 )
@@ -485,6 +550,7 @@ class HostElfIngestPlugin:
         *,
         source_path: Path,
         section_name: str,
+        extraction_prefix_head: tuple[str, ...] = (),
     ) -> Iterator[GPUCodeBlob]:
         """Scan section data for fatbin containers and extract blobs.
 
@@ -523,6 +589,7 @@ class HostElfIngestPlugin:
 
             extraction_prefix = [
                 source_path.name,
+                *extraction_prefix_head,
                 f"{section_name}[{fatbin_index}]",
             ]
 

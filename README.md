@@ -47,6 +47,7 @@ more is harmless.
 | | formats | what comes out |
 |---|---|---|
 | **Host binaries** | ELF, PE (`.exe`/`.dll`), Mach-O | the embedded containers, then their contents — NVIDIA, HIP, oneAPI/SYCL and OpenMP offload sections |
+| | `ar` static archives (`.a`) | every member object, walked with the same ELF section reader — their members carry `.nv_fatbin` sections just as a shared object does |
 | **NVIDIA** | cubin, fatbin | the cubin itself; one blob per cubin inside a fatbin (PTX entries in a fatbin are skipped) |
 | **AMD** | code objects (`.co`/`.hsaco`), clang offload bundles, HIP fatbins | one blob per AMD entry; non-AMD entries are skipped |
 | **Intel** | ZE binaries (zebin) | the code object |
@@ -79,6 +80,19 @@ framework.
 | safetensors | the producing framework and the tensor count |
 | ONNX — **experimental** | ir_version, producer name and version, opset imports |
 | TFLite — **experimental** | the schema version and file identifier |
+
+### Static archives
+
+A `.a` archive's members carry `.nv_fatbin` sections just as a shared object
+does. Only the shared object used to be read; the archive came back empty, with nothing in
+the output saying the format was merely unsupported rather than devoid of GPU
+code.
+
+Members are read one at a time out of the file rather than by loading the
+archive, so memory use follows the size of one member rather than the size of
+the archive. A member is an ELF image, so the ELF section
+walk is reused rather than reimplemented; the member name is carried into
+`extraction_path` so a blob can be traced back to the object it came from.
 
 ### Several vendors from one host binary
 

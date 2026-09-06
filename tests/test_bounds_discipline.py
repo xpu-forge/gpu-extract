@@ -675,9 +675,9 @@ class TestPluginDiscoveryIsolatesFailures:
 
         monkeypatch.setattr("importlib.metadata.entry_points", patched)
         found = iter_plugins()
-        assert len(found) >= 18
+        assert len(found) >= 19
         assert "exploding" not in {getattr(p, "name", None) for p in found}
 
     def test_every_registered_plugin_still_loads(self) -> None:
         names = {p.name for p in iter_plugins()}
-        assert len(names) == 18
+        assert len(names) == 19

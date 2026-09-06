@@ -83,6 +83,7 @@ Homepage = "https://github.com/xpu-forge/gpu-extract"
 # Discovery group. A caller iterates this to find every available extractor.
 [project.entry-points."gpu_extract.plugins"]
 amd_clang_bundle = "gpu_extract.plugins.amd_clang_bundle:AmdClangBundleIngestPlugin"
+ar_archive = "gpu_extract.plugins.ar_archive:ArArchiveIngestPlugin"
 amd_offload = "gpu_extract.plugins.amd_offload:AmdOffloadIngestPlugin"
 cubin = "gpu_extract.plugins.cubin:CubinIngestPlugin"
 falcon = "gpu_extract.plugins.falcon:FalconIngestPlugin"
