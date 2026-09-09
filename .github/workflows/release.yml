@@ -1,0 +1,125 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # A tag that disagrees with the version in pyproject.toml produces a
+      # release whose asset names do not match its tag, and a wheel whose
+      # version is not the one the tag names. Checking it here costs nothing,
+      # and published release assets should not be replaced after the fact.
+      - name: Tag matches the packaged version
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME#v}"
+          VER=$(python -c "import tomllib;print(tomllib.load(open('pyproject.toml','rb'))['project']['version'])")
+          echo "tag=$TAG  pyproject=$VER"
+          if [ "$TAG" != "$VER" ]; then
+            echo "::error::tag v$TAG does not match pyproject version $VER"
+            exit 1
+          fi
+
+      - name: Build sdist and wheel
+        run: |
+          set -euo pipefail
+          pip install build twine
+          python -m build
+          twine check dist/*
+
+      # The package is a set of parsers and their fixtures. Anything much
+      # larger means the sdist has swallowed something it should not have --
+      # a corpus, a build tree, a virtualenv. Size is the only symptom.
+      - name: Distributables are the expected size and contents
+        run: |
+          set -euo pipefail
+          for f in dist/*; do
+            echo "$(stat -c%s "$f") bytes  $f"
+          done
+          BYTES=$(du -sb dist | cut -f1)
+          if [ "$BYTES" -gt 20000000 ]; then
+            echo "::error::dist/ is $BYTES bytes, over the 20 MB ceiling"
+            exit 1
+          fi
+          # Nothing private, no scratch, no virtualenv.
+          if tar tzf dist/*.tar.gz | grep -Ei 'CLAUDE\.md|/\.claude/|\.venv/|\.pytest_cache|\.mypy_cache'; then
+            echo "::error::sdist contains files that must not ship"
+            exit 1
+          fi
+
+      # The contract is that discovery works from an INSTALLED distribution,
+      # not from a source checkout -- so this installs the built wheel and runs
+      # from outside the tree, exactly as CI does.
+      - name: Wheel installs and every plugin loads from its entry point
+        run: |
+          set -euo pipefail
+          pip install dist/*.whl
+          cd "$RUNNER_TEMP"
+          python -c "
+          import gpu_extract
+          ps = gpu_extract.iter_plugins()
+          assert len(ps) >= 19, f'only {len(ps)} plugins discovered from the wheel'
+          print(f'wheel OK: {len(ps)} plugins')
+          "
+
+      - name: Generate SBOM (CycloneDX)
+        run: |
+          set -euo pipefail
+          pip install cyclonedx-bom
+          cyclonedx-py environment -o dist/sbom.cdx.json
+
+      - name: Generate SHA256 checksums
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum * > SHA256SUMS
+          cat SHA256SUMS
+
+      # Build provenance is not available for a PRIVATE repository on this
+      # organisation's plan. Left in and made non-blocking rather than deleted,
+      # so it starts working by itself if the repo goes public or the plan
+      # changes. It must not gate the release: failing here would skip
+      # "Create release" entirely and publish nothing, which is what happened
+      # on ghidra-applegpu's first tag.
+      - name: Attest build provenance (best effort)
+        id: attest
+        continue-on-error: true
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: "dist/*.whl"
+
+      - name: Record whether the artifacts are attested
+        id: attestation_status
+        run: |
+          if [ "${{ steps.attest.outcome }}" = "success" ]; then
+            echo "note=Artifacts carry a GitHub build-provenance attestation." >> $GITHUB_OUTPUT
+          else
+            echo "note=Artifacts are NOT attested (build provenance is unavailable for this repository). Verify with SHA256SUMS." >> $GITHUB_OUTPUT
+          fi
+
+      - name: Create release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/*.whl
+            dist/*.tar.gz
+            dist/sbom.cdx.json
+            dist/SHA256SUMS
+          generate_release_notes: true
+          body: |
+            ${{ steps.attestation_status.outputs.note }}
