@@ -75,6 +75,9 @@ MATRIX: list[IngestCase] = [
     # sm_90 and sm_90a are byte-identical in e_flags under CUDA 13; the suffix
     # comes from the .note.nv.tkinfo note, as it does for cuobjdump.
     IngestCase("cubins/saxpy_cuda13_sm90a.cubin", "cubin", "nvidia", "cubin", _SM, expected_archs=("sm_90a",)),
+    # nvcc 13.5, three kernels with launch bounds, shared memory and a stack
+    # frame; its .nv.info metadata is pinned in test_nvidia_real_toolkit_output.
+    IngestCase("cubins/launch_meta_sm80.cubin", "cubin", "nvidia", "cubin", _SM, expected_archs=("sm_80",)),
     # A CUDA 13 .nv_fatbin section: three containers, eight of the nine ELF
     # entries zstd-compressed, two of them arch-variant targets. The walk used
     # to read the container at offset 0 and stop, and the entry parser rejected

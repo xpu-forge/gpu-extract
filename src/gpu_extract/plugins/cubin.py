@@ -66,16 +66,35 @@ SHT_STRTAB = 3
 STT_FUNC = 2
 STB_GLOBAL = 1
 
-# .nv.info attribute IDs (subset)
-EIATTR_REGCOUNT = 0x1704
-EIATTR_MAX_STACK_SIZE = 0x0523
-EIATTR_MIN_STACK_SIZE = 0x0212
-EIATTR_S2RCTAID_INSTR_OFFSETS = 0x1D04
-EIATTR_PARAM_CBANK = 0x0A04
-EIATTR_CBANK_PARAM_SIZE = 0x1903
-EIATTR_MAXREG_COUNT = 0x1B03
-EIATTR_EXIT_INSTR_OFFSETS = 0x1C04
-EIATTR_SHARED_MEMORY_SIZE = 0x0804  # not officially documented, varies
+# .nv.info entries.  Each starts with a format byte and an attribute byte.
+# NVAL/BVAL/HVAL entries are four bytes with any value in the low bytes of the
+# second half-word; only SVAL carries a size, followed by that many bytes.
+# The IDs and formats below were read off nvcc 13.5 output and named by
+# ``cuobjdump -elf`` from CUDA 12.4, which still decodes them.  This table
+# used to be keyed on a 16-bit (id, size) misreading: "REGCOUNT" 0x1704 was
+# really KPARAM_INFO, and HVAL values were taken for sizes and skipped over.
+EIFMT_NVAL = 0x01
+EIFMT_BVAL = 0x02
+EIFMT_HVAL = 0x03
+EIFMT_SVAL = 0x04
+
+# In the file-wide .nv.info, as SVAL (function symbol index u32, value u32).
+EIATTR_FRAME_SIZE = 0x11
+EIATTR_MIN_STACK_SIZE = 0x12
+EIATTR_MAX_STACK_SIZE = 0x23
+EIATTR_REGCOUNT = 0x2F
+# In .nv.info.<kernel>.
+EIATTR_MAX_THREADS = 0x05  # SVAL, (x, y, z) from __launch_bounds__
+EIATTR_CBANK_PARAM_SIZE = 0x19  # HVAL
+EIATTR_MAXREG_COUNT = 0x1B  # HVAL
+EIATTR_NUM_BARRIERS = 0x4C  # BVAL
+
+_PER_FUNCTION_ATTRS = {
+    EIATTR_REGCOUNT: "register_count",
+    EIATTR_FRAME_SIZE: "frame_size",
+    EIATTR_MIN_STACK_SIZE: "min_stack_size",
+    EIATTR_MAX_STACK_SIZE: "max_stack_size",
+}
 
 
 def _section_bytes(data: bytes, sec: dict[str, Any]) -> bytes:
@@ -307,43 +326,69 @@ class CubinIngestPlugin:
                 return None
         return None
 
-    def _parse_nv_info(self, data: bytes, sec: dict[str, Any], endian: str) -> dict[str, Any]:
-        """Parse a .nv.info section for kernel metadata attributes.
+    @staticmethod
+    def _iter_nv_info(sec_data: bytes, endian: str) -> Iterator[tuple[int, int, int, bytes]]:
+        """Yield ``(format, attribute, value, payload)`` for each entry.
 
-        The .nv.info format consists of a sequence of attribute entries:
-            - 2-byte attribute ID
-            - 2-byte attribute size
-            - variable-length payload
-
-        Returns a dict of parsed attributes.
+        ``value`` is the inline value of a BVAL/HVAL entry (0 otherwise);
+        ``payload`` is the bytes of an SVAL entry (empty otherwise).  A
+        truncated entry ends the walk.
         """
-        info: dict[str, Any] = {}
-        sec_data = _section_bytes(data, sec)
         pos = 0
-
         while pos + 4 <= len(sec_data):
-            attr_id = u16(sec_data, pos, endian, ".nv.info attribute id")
-            attr_sz = u16(sec_data, pos + 2, endian, ".nv.info attribute size")
+            fmt = sec_data[pos]
+            attr = sec_data[pos + 1]
+            half = u16(sec_data, pos + 2, endian, ".nv.info entry")
             pos += 4
+            if fmt == EIFMT_SVAL:
+                if pos + half > len(sec_data):
+                    return
+                yield fmt, attr, 0, read_slice(sec_data, pos, half, ".nv.info payload")
+                pos += half
+            elif fmt == EIFMT_BVAL:
+                yield fmt, attr, half & 0xFF, b""
+            elif fmt in (EIFMT_NVAL, EIFMT_HVAL):
+                yield fmt, attr, half, b""
+            else:
+                # An unknown format has an unknown length; stop rather than
+                # misread everything after it.
+                return
 
-            if pos + attr_sz > len(sec_data):
-                break
-
-            payload = read_slice(sec_data, pos, attr_sz, ".nv.info attribute payload")
-
-            if attr_id == EIATTR_REGCOUNT and attr_sz >= 4:
-                info["register_count"] = u32(payload, 0, endian, "EIATTR_REGCOUNT")
-            elif attr_id == EIATTR_MAXREG_COUNT and attr_sz >= 4:
-                info["max_register_count"] = u32(payload, 0, endian, "EIATTR_MAXREG_COUNT")
-            elif attr_id == EIATTR_CBANK_PARAM_SIZE and attr_sz >= 4:
-                info["param_cbank_size"] = u32(payload, 0, endian, "EIATTR_CBANK_PARAM_SIZE")
-            elif attr_id == EIATTR_MAX_STACK_SIZE and attr_sz >= 4:
-                info["max_stack_size"] = u32(payload, 0, endian, "EIATTR_MAX_STACK_SIZE")
-
-            # Advance past payload, aligned to 4 bytes
-            pos += (attr_sz + 3) & ~3
-
+    def _parse_nv_info(self, data: bytes, sec: dict[str, Any], endian: str) -> dict[str, Any]:
+        """Parse a kernel's own ``.nv.info.<kernel>`` section."""
+        info: dict[str, Any] = {}
+        for fmt, attr, value, payload in self._iter_nv_info(_section_bytes(data, sec), endian):
+            if attr == EIATTR_CBANK_PARAM_SIZE and fmt == EIFMT_HVAL:
+                info["param_cbank_size"] = value
+            elif attr == EIATTR_MAXREG_COUNT and fmt == EIFMT_HVAL:
+                info["max_register_count"] = value
+            elif attr == EIATTR_NUM_BARRIERS and fmt in (EIFMT_BVAL, EIFMT_HVAL):
+                info["num_barriers"] = value
+            elif attr == EIATTR_MAX_THREADS and fmt == EIFMT_SVAL and len(payload) >= 12:
+                dims = [u32(payload, k, endian, "EIATTR_MAX_THREADS") for k in (0, 4, 8)]
+                info["max_threads_dims"] = dims
+                product = 1
+                for d in dims:
+                    product *= d or 1
+                info["max_threads_per_block"] = product
         return info
+
+    def _parse_global_nv_info(
+        self, data: bytes, sec: dict[str, Any], endian: str, symbol_names: list[str]
+    ) -> dict[str, dict[str, int]]:
+        """Parse the file-wide ``.nv.info``: per-function register count,
+        frame size and stack sizes, keyed by function symbol name.
+        """
+        out: dict[str, dict[str, int]] = {}
+        for fmt, attr, _value, payload in self._iter_nv_info(_section_bytes(data, sec), endian):
+            key = _PER_FUNCTION_ATTRS.get(attr)
+            if key is None or fmt != EIFMT_SVAL or len(payload) < 8:
+                continue
+            index = u32(payload, 0, endian, ".nv.info symbol index")
+            if not 0 < index < len(symbol_names) or not symbol_names[index]:
+                continue
+            out.setdefault(symbol_names[index], {})[key] = u32(payload, 4, endian, f".nv.info {key}")
+        return out
 
     def _parse_metadata(self, data: bytes) -> dict[str, Any]:
         """Parse ELF sections to extract kernel names and metadata.
@@ -410,6 +455,7 @@ class CubinIngestPlugin:
                 strtab_sec = sec
 
         func_symbols: list[str] = []
+        symbol_names: list[str] = []
         if symtab_sec is not None:
             # Find the associated string table
             if strtab_sec is None and symtab_sec["sh_link"] < len(sections):
@@ -418,6 +464,7 @@ class CubinIngestPlugin:
             if strtab_sec is not None:
                 try:
                     symbols = _elf.parse_symbol_table(data, symtab_sec, strtab_sec, endian, ei_class)
+                    symbol_names = [sym["name"] for sym in symbols]
                     for sym in symbols:
                         if sym["type"] == STT_FUNC and sym["name"]:
                             func_symbols.append(sym["name"])
@@ -428,18 +475,35 @@ class CubinIngestPlugin:
         all_kernels = list(dict.fromkeys(kernel_names + func_symbols))
         metadata["kernel_names"] = all_kernels
 
-        # Parse .nv.info sections for per-kernel metadata
+        # Per-kernel launch metadata, keyed by kernel name.  A kernel is a
+        # .text.<name> section; device functions inlined into it are not keys.
+        kernels = {name[len(".text.") :]: sec for sec in sections if (name := sec.get("name", "")).startswith(".text.")}
         nv_info_data: dict[str, Any] = {}
+        per_function: dict[str, dict[str, int]] = {}
         for sec in sections:
             name = sec.get("name", "")
-            if name == ".nv.info" or name.startswith(".nv.info."):
-                try:
+            try:
+                if name == ".nv.info":
+                    per_function = self._parse_global_nv_info(data, sec, endian, symbol_names)
+                elif name.startswith(".nv.info."):
                     parsed = self._parse_nv_info(data, sec, endian)
                     if parsed:
-                        kernel_key = name[len(".nv.info.") :] if name.startswith(".nv.info.") else "__global__"
-                        nv_info_data[kernel_key] = parsed
-                except (ExtractError, struct.error, IndexError):
-                    logger.debug("Failed to parse {} section", name)
+                        nv_info_data.setdefault(name[len(".nv.info.") :], {}).update(parsed)
+            except (ExtractError, struct.error, IndexError):
+                logger.debug("Failed to parse {} section", name)
+        for kernel, text_sec in kernels.items():
+            record = nv_info_data.setdefault(kernel, {})
+            record.update(per_function.get(kernel, {}))
+            # The top byte of a kernel's .text sh_info is its register count;
+            # it agrees with EIATTR_REGCOUNT and is there when that is not.
+            regs = (int(text_sec.get("sh_info", 0)) >> 24) & 0xFF
+            if regs and "register_count" not in record:
+                record["register_count"] = regs
+        for sec in sections:
+            name = sec.get("name", "")
+            if name.startswith(".nv.shared.") and name[len(".nv.shared.") :] in kernels:
+                nv_info_data.setdefault(name[len(".nv.shared.") :], {})["shared_memory_size"] = int(sec["sh_size"])
+        nv_info_data = {k: v for k, v in nv_info_data.items() if v}
 
         if nv_info_data:
             metadata["nv_info"] = nv_info_data

@@ -374,3 +374,71 @@ class TestLz4Entries:
         assert block[1:5] == b"\x7fELF", "the literal run should put the magic right after the token"
         # Padded as nvcc pads, so the payload clears the minimum ELF size.
         assert self._extract(tmp_path, _lz4_fatbin(block + bytes(64), block_size=0, declared=0, flags=0x11)) == []
+
+
+# ---------------------------------------------------------------------------
+# 5. Per-kernel launch metadata from .nv.info
+# ---------------------------------------------------------------------------
+
+
+class TestKernelLaunchMetadata:
+    """``.nv.info`` entries are (format byte, attribute byte, ...); only SVAL
+    entries carry a size.  The parser used to read every entry as a 16-bit id
+    and a 16-bit size, so "REGCOUNT" matched KPARAM_INFO, inline HVAL values
+    were skipped over as sizes, and the per-function attributes in the
+    file-wide ``.nv.info`` (register count, frame and stack sizes, keyed by
+    symbol index) were never read.  The one field it reported,
+    ``param_cbank_size``, came back 792,324 for a kernel with 8 bytes of
+    parameters.
+    """
+
+    # launch_meta.cu:
+    #   __global__ void __launch_bounds__(256) bounded(float *o, const float *i, int n) {
+    #     __shared__ float tile[512];
+    #     int t = threadIdx.x; tile[t] = i[t]; __syncthreads(); o[t] = tile[(t * 7) & 511];
+    #   }
+    #   __device__ __noinline__ float deep(volatile float *p, int k) {
+    #     float a[40]; for (int j = 0; j < 40; ++j) a[j] = p[j * k]; return a[k % 40];
+    #   }
+    #   __global__ void stacky(float *o, volatile float *p, int k) { o[threadIdx.x] = deep(p, k); }
+    #   __global__ void plain(float *o) { o[threadIdx.x] = 1.f; }
+    # $ nvcc -cubin -arch=sm_80 -o launch_meta_sm80.cubin launch_meta.cu   (nvcc 13.5)
+    # $ cuobjdump -elf launch_meta_sm80.cubin   (cuobjdump 12.4 names the attributes)
+    # $ cuobjdump -res-usage launch_meta_sm80.cubin
+    GROUND_TRUTH = {
+        "_Z5plainPf": {
+            "register_count": 8,
+            "frame_size": 0,
+            "min_stack_size": 0,
+            "param_cbank_size": 8,
+            "max_register_count": 255,
+        },
+        "_Z6stackyPfPVfi": {
+            "register_count": 40,
+            "frame_size": 160,
+            "min_stack_size": 160,
+            "param_cbank_size": 20,
+            "max_register_count": 255,
+        },
+        "_Z7boundedPfPKfi": {
+            "register_count": 12,
+            "frame_size": 0,
+            "min_stack_size": 0,
+            "param_cbank_size": 20,
+            "max_register_count": 255,
+            "max_threads_dims": [256, 1, 1],
+            "max_threads_per_block": 256,
+            "num_barriers": 1,
+            "shared_memory_size": 2048,
+        },
+    }
+
+    def test_every_kernel_matches_cuobjdump(self) -> None:
+        blob = next(iter(CubinIngestPlugin().extract(_require("launch_meta_sm80.cubin"))))
+        assert blob.container_metadata["nv_info"] == self.GROUND_TRUTH
+
+    def test_an_inlined_device_function_is_not_a_kernel(self) -> None:
+        """``deep`` has its own frame-size entry but is inlined into ``stacky``'s
+        .text; it must not appear as a kernel of its own."""
+        blob = next(iter(CubinIngestPlugin().extract(_require("launch_meta_sm80.cubin"))))
+        assert not any("deep" in name for name in blob.container_metadata["nv_info"])
