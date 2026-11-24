@@ -255,3 +255,122 @@ class TestZstdFraming:
         zstandard = pytest.importorskip("zstandard")
         bomb = zstandard.ZstdCompressor().compress(bytes(600 * 1024 * 1024))
         assert FatbinIngestPlugin()._decompress_payload(bomb, 0, 0) is None
+
+
+# ---------------------------------------------------------------------------
+# 4. CUDA 11/12 fatbins: LZ4-compressed entries
+# ---------------------------------------------------------------------------
+
+
+class TestCuda12Fatbin:
+    """CUDA 11.x and 12.x compress fatbin entries with LZ4, not zstd.
+
+    An LZ4 block usually opens with a literal run, so its first byte is a
+    token and the next four are the ELF magic.  The entry parser used to treat
+    that token as a "framing byte", skip it, and emit the compressed stream as
+    a cubin, so every LZ4-compressed entry came out
+    as unreadable LZ4 that claimed to be ELF.  Every committed fixture was
+    either CUDA 13 (zstd) or uncompressed, so nothing could notice.
+    """
+
+    FIXTURE = "multiarch_cuda12.fatbin"
+
+    # $ nvcc -Xfatbin=-compress-all -Xcompiler -fPIC \
+    #       -gencode ...{60,75,80,90a} -c a.cu / b.cu      (nvcc 12.4.131)
+    # $ nvcc -shared -o libmulti12.so a.o b.o   (then: the .nv_fatbin section)
+    # $ cuobjdump -xelf all multiarch_cuda12.fatbin && sha256sum *.cubin
+    GROUND_TRUTH = {
+        "a41c0d2404d419c730c2d3e7c0ff6cc040028e9f23ff3fd07fb0d40a232b49d3": "sm_52",
+        "45b0e4796e00cb2420eb8c6576af22a2a9fc83947cef3291d5b1fd5d06ac7897": "sm_60",
+        "13eb77dcc500b8b5c02f20191d4c9b91e717d0ef2800b74c32ea7cabb59c46aa": "sm_75",
+        "c7865b6f4a40734d0b3e498bd48af529d7ea089ecb318764019eba55cfd569a0": "sm_80",
+        "bcd5596d620adb47cc4037e92f76ee1d3769ba6a4e0c394ec965aab67901db12": "sm_90a",
+        "e06e11e5ab19eedbae53146199d3b76f724e5ae65b5d470968f4ec8230e3fe85": "sm_60",
+        "f136da19196ff18757bd435ef63a387e775d57d51c41468c38022650af3c4693": "sm_75",
+        "9ce5707e1c1876ad2c86f6b24bc24d680a16f9dd90391735cb54fbb522584354": "sm_80",
+        "4ed78836cc66b1db9d3fccd9fe88bf4edc2050fbfdffc6e19e12f9226e860024": "sm_90a",
+    }
+
+    @pytest.fixture()
+    def blobs(self) -> list:
+        return list(FatbinIngestPlugin().extract(_require(self.FIXTURE)))
+
+    def test_every_cubin_is_byte_identical_to_cuobjdump(self, blobs: list) -> None:
+        import hashlib
+
+        got = {hashlib.sha256(b.raw_bytes).hexdigest(): b.target_arch for b in blobs}
+        assert got == self.GROUND_TRUTH
+
+    def test_the_lz4_entries_are_recorded_as_such(self, blobs: list) -> None:
+        compressions = collections.Counter(b.container_metadata["fatbin_compression"] for b in blobs)
+        # The sm_52 entry is the device-link stub, which nvcc leaves uncompressed.
+        assert compressions == {"lz4": 8, None: 1}
+        assert all(
+            b.container_metadata["fatbin_compressed"] == (b.container_metadata["fatbin_compression"] is not None)
+            for b in blobs
+        )
+
+    def test_extract_blobs_reports_the_same_thing(self) -> None:
+        blobs = list(extract_blobs(_require(self.FIXTURE)))
+        assert collections.Counter(b.target_arch for b in blobs) == collections.Counter(self.GROUND_TRUTH.values())
+
+
+def _lz4_fatbin(payload: bytes, *, block_size: int, declared: int, flags: int = 0x2011) -> bytes:
+    """One container holding one ELF entry laid out the way nvcc 12 writes it."""
+    import struct
+
+    header_size = 72
+    entry = bytearray(header_size)
+    struct.pack_into("<HHIQ", entry, 0, 2, 0x101, header_size, len(payload))
+    struct.pack_into("<I", entry, 0x10, block_size)
+    struct.pack_into("<I", entry, 0x1C, 80)
+    struct.pack_into("<Q", entry, 0x28, flags)
+    struct.pack_into("<Q", entry, 0x38, declared)
+    body = bytes(entry) + payload
+    return struct.pack("<IHHQ", 0xBA55ED50, 1, 16, len(body)) + body
+
+
+class TestLz4Entries:
+    """The header sizes an LZ4 entry depends on are pinned one at a time."""
+
+    ELF = b"\x7fELF" + bytes(range(256)) * 8
+
+    @staticmethod
+    def _block(data: bytes) -> bytes:
+        lz4_block = pytest.importorskip("lz4.block")
+        return lz4_block.compress(data, store_size=False)
+
+    def _extract(self, tmp_path: Path, blob: bytes) -> list:
+        path = tmp_path / "e.fatbin"
+        path.write_bytes(blob)
+        return list(FatbinIngestPlugin().extract(path))
+
+    def test_a_padded_block_inflates_completely(self, tmp_path: Path) -> None:
+        block = self._block(self.ELF)
+        blobs = self._extract(tmp_path, _lz4_fatbin(block + bytes(7), block_size=len(block), declared=len(self.ELF)))
+        assert [b.raw_bytes for b in blobs] == [self.ELF]
+        assert blobs[0].target_arch == "sm_80"
+
+    def test_a_declared_size_that_disagrees_is_refused(self, tmp_path: Path) -> None:
+        block = self._block(self.ELF)
+        assert self._extract(tmp_path, _lz4_fatbin(block, block_size=len(block), declared=len(self.ELF) + 1)) == []
+
+    def test_a_block_size_past_the_payload_is_refused(self, tmp_path: Path) -> None:
+        block = self._block(self.ELF)
+        assert self._extract(tmp_path, _lz4_fatbin(block, block_size=len(block) + 1, declared=len(self.ELF))) == []
+
+    def test_an_amplification_bomb_is_refused_before_allocating(self, tmp_path: Path) -> None:
+        block = self._block(self.ELF)
+        assert self._extract(tmp_path, _lz4_fatbin(block, block_size=len(block), declared=1 << 40)) == []
+
+    def test_compressed_bytes_are_never_passed_off_as_a_cubin(self, tmp_path: Path) -> None:
+        """The old failure, directly: an LZ4 block behind its token byte looks
+        like an ELF one byte in.  Without the LZ4 flag it must be refused, not
+        trimmed and emitted.
+        """
+        # A short literal run, as in a real cubin header: one token byte, then
+        # the magic.  (A run of 15 or more adds length bytes after the token.)
+        block = self._block(b"\x7fELF\x02\x01\x013\x07" + bytes(4000))
+        assert block[1:5] == b"\x7fELF", "the literal run should put the magic right after the token"
+        # Padded as nvcc pads, so the payload clears the minimum ELF size.
+        assert self._extract(tmp_path, _lz4_fatbin(block + bytes(64), block_size=0, declared=0, flags=0x11)) == []

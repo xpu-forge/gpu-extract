@@ -89,6 +89,20 @@ MATRIX: list[IngestCase] = [
         min_blobs=9,
         expected_archs=("sm_120", "sm_120", "sm_75", "sm_75", "sm_75", "sm_80", "sm_80", "sm_90a", "sm_90a"),
     ),
+    # A CUDA 12.4 .nv_fatbin section: three containers, eight of the nine ELF
+    # entries LZ4-compressed. The LZ4 token before the ELF magic used to be
+    # skipped as a "framing byte" and the compressed stream emitted as a
+    # cubin. Archs match ``cuobjdump -lelf``; bytes are pinned in
+    # test_nvidia_real_toolkit_output.py.
+    IngestCase(
+        "cubins/multiarch_cuda12.fatbin",
+        "fatbin",
+        "nvidia",
+        "fatbin_extracted",
+        _SM,
+        min_blobs=9,
+        expected_archs=("sm_52", "sm_60", "sm_60", "sm_75", "sm_75", "sm_80", "sm_80", "sm_90a", "sm_90a"),
+    ),
     # A static archive: two relocatable objects, each with its own compressed
     # multi-arch .nv_fatbin. Only shared objects used to be opened -- a static
     # archive came back empty, with nothing saying the format was simply

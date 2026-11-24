@@ -39,10 +39,6 @@ ELF_MAGIC = b"\x7fELF"
 # ``GPUCodeBlob.from_bytes(b"")`` and came back with the sha256 of nothing.
 MIN_ELF_PAYLOAD_BYTES = 52
 
-# CUDA 12.x prepends a framing byte before the ELF magic; the prefix observed
-# is one byte, and nothing legitimate needs more than a handful.
-MAX_ELF_PREFIX_BYTES = 16
-
 # A fatbin is not something to load into memory on the strength of a four-byte
 # magic.  ``host_elf``, ``pe_host``, ``macho_host``, ``gsp`` and ``falcon``
 # already refuse rather than die; this one used to read whatever it was given.
@@ -55,8 +51,15 @@ ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
 # Little-endian encoding of FATBIN_MAGIC, for scanning.
 _FATBIN_MAGIC_LE = FATBIN_MAGIC.to_bytes(4, "little")
 
-# Bit 0x08 of the entry flags word (+0x18) marks a compressed payload.
-FATBIN_FLAG_COMPRESSED = 0x08
+# The entry word at +0x28 says how the payload is compressed.  Bit 0x2000 is
+# LZ4 (CUDA 11.x/12.x), bit 0x8000 is zstd (CUDA 13).  An entry with either
+# bit set carries a non-zero compressed size at +0x10 and uncompressed size
+# at +0x38.
+FATBIN_ENTRY_FLAGS_OFFSET = 0x28
+FATBIN_FLAG_LZ4 = 0x2000
+FATBIN_FLAG_ZSTD = 0x8000
+FATBIN_ENTRY_COMPRESSED_SIZE_OFFSET = 0x10
+FATBIN_ENTRY_UNCOMPRESSED_SIZE_OFFSET = 0x38
 
 # Bit 0x100000 of the entry word at +0x28 marks an arch-*variant* target
 # (``sm_90a`` rather than ``sm_90``).  The variant is not recoverable from the
@@ -64,7 +67,7 @@ FATBIN_FLAG_COMPRESSED = 0x08
 # there -- so without this the fatbin path labels every arch-variant cubin as
 # its base architecture.  Checked against ``cuobjdump -lelf``
 # on the committed fixtures.
-FATBIN_ENTRY_VARIANT_OFFSET = 0x28
+FATBIN_ENTRY_VARIANT_OFFSET = FATBIN_ENTRY_FLAGS_OFFSET
 FATBIN_FLAG_ARCH_VARIANT = 0x100000
 
 # How many zstd frames one entry may hold.  An entry normally holds
@@ -390,6 +393,86 @@ class FatbinIngestPlugin:
         )
         return out
 
+    def _decompress_lz4(
+        self,
+        data: bytes,
+        pos: int,
+        payload: bytes,
+        entry_index: int,
+        entry_header_size: int,
+    ) -> bytes | None:
+        """Inflate an LZ4-compressed entry payload, or ``None`` if it cannot be.
+
+        The payload is one raw LZ4 block (no frame), so the decoder needs both
+        sizes from the header: the block length at ``+0x10`` -- the payload
+        size is padded, and LZ4 reads padding as more tokens -- and the
+        uncompressed size at ``+0x38``.  The uncompressed size is a ceiling the
+        decoder enforces, checked against ``_MAX_DECOMPRESSED_ENTRY_BYTES``
+        before anything is allocated, and the output must fill it exactly.
+        """
+        if entry_header_size < FATBIN_ENTRY_UNCOMPRESSED_SIZE_OFFSET + 8:
+            logger.warning(
+                "Fatbin entry {} is LZ4-compressed but its {}-byte header holds no sizes; skipping",
+                entry_index,
+                entry_header_size,
+            )
+            return None
+        block_size = u32(
+            data,
+            pos + FATBIN_ENTRY_COMPRESSED_SIZE_OFFSET,
+            "<",
+            f"fatbin entry {entry_index} compressed size",
+        )
+        declared = u64(
+            data,
+            pos + FATBIN_ENTRY_UNCOMPRESSED_SIZE_OFFSET,
+            "<",
+            f"fatbin entry {entry_index} uncompressed size",
+        )
+        if not 0 < block_size <= len(payload):
+            logger.warning(
+                "Fatbin entry {} declares a {}-byte LZ4 block in a {}-byte payload; skipping",
+                entry_index,
+                block_size,
+                len(payload),
+            )
+            return None
+        if not 0 < declared <= _MAX_DECOMPRESSED_ENTRY_BYTES:
+            logger.warning(
+                "Fatbin entry {} declares {} uncompressed bytes, outside 1..{}; skipping",
+                entry_index,
+                declared,
+                _MAX_DECOMPRESSED_ENTRY_BYTES,
+            )
+            return None
+        try:
+            import lz4.block
+        except ImportError:
+            logger.warning(
+                "Fatbin entry {} is LZ4-compressed but the 'lz4' package is not "
+                "installed; install gpu-extract's dependencies to read CUDA 11/12 fatbins",
+                entry_index,
+            )
+            return None
+        try:
+            out = lz4.block.decompress(payload[:block_size], uncompressed_size=int(declared))
+        except (lz4.block.LZ4BlockError, ValueError) as exc:
+            logger.warning("Fatbin entry {} LZ4 payload did not decompress: {}", entry_index, exc)
+            return None
+        except MemoryError:
+            logger.warning("Fatbin entry {} ran out of memory during decompression", entry_index)
+            return None
+        if len(out) != declared:
+            logger.warning(
+                "Fatbin entry {} declares {} uncompressed bytes but produced {}; skipping",
+                entry_index,
+                declared,
+                len(out),
+            )
+            return None
+        logger.debug("Fatbin entry {}: LZ4 inflated {} -> {} bytes", entry_index, block_size, len(out))
+        return bytes(out)
+
     def _entry_sizes(self, data: bytes, pos: int) -> tuple[int, int]:
         """Return (entry_header_size, payload_size) for the entry at *pos*.
 
@@ -442,17 +525,18 @@ class FatbinIngestPlugin:
         #     cubin as "sm_0").
         sm_version = 0
         arch_suffix = ""
+        entry_flags = 0
         if entry_header_size >= 32 and pos + entry_header_size <= len(data):
             sm_field_off = 28 if entry_header_size >= 64 else 20
             sm_version = u32(data, pos + sm_field_off, "<", f"fatbin entry {entry_index} sm version")
             if entry_header_size >= FATBIN_ENTRY_VARIANT_OFFSET + 8:
-                variant_word = u64(
+                entry_flags = u64(
                     data,
-                    pos + FATBIN_ENTRY_VARIANT_OFFSET,
+                    pos + FATBIN_ENTRY_FLAGS_OFFSET,
                     "<",
                     f"fatbin entry {entry_index} target flags",
                 )
-                if variant_word & FATBIN_FLAG_ARCH_VARIANT:
+                if entry_flags & FATBIN_FLAG_ARCH_VARIANT:
                     arch_suffix = "a"
 
         logger.debug(
@@ -499,8 +583,20 @@ class FatbinIngestPlugin:
 
         payload = data[payload_start:payload_end]
 
-        compressed = False
-        if payload[:4] == ZSTD_MAGIC:
+        compression: str | None = None
+        if entry_flags & FATBIN_FLAG_LZ4:
+            # CUDA 11.x/12.x compress entries as one raw LZ4 block.  The block
+            # usually opens with a literal run whose token byte (0xa2, 0xf0,
+            # ...) sits just before the ELF magic, so the compressed bytes look
+            # like an ELF behind a one-byte "prefix".  This code used to skip
+            # that byte and emit the still-compressed stream as a cubin: every
+            # LZ4-compressed entry came out that way, unreadable.
+            inflated = self._decompress_lz4(data, pos, payload, entry_index, entry_header_size)
+            if inflated is None:
+                return None
+            payload = inflated
+            compression = "lz4"
+        elif entry_flags & FATBIN_FLAG_ZSTD or payload[:4] == ZSTD_MAGIC:
             # Every ELF entry in a CUDA 13 fatbin is a zstd frame.  This code
             # only ever looked for an ELF header, found none, and dropped the
             # entry with a warning nobody reads, so every compressed entry was
@@ -512,31 +608,20 @@ class FatbinIngestPlugin:
             if decompressed is None:
                 return None
             payload = decompressed
-            compressed = True
+            compression = "zstd"
 
-        # Validate it looks like an ELF.  Some entries carry a short prefix
-        # before the ELF header; skip up to a small bound when locating it.
-        #
-        # This used to assert that "CUDA 12.x prepends a single 0xa2 framing
-        # byte before the ELF magic in every entry".  Nothing supports that.
-        # The prefix scan is worth keeping as tolerance, but the
-        # claim about what it is tolerating was invented.
+        # What is left must be an ELF image from its first byte.  There used
+        # to be a tolerance here for a few bytes before the magic; the only
+        # thing it ever tolerated was an LZ4 token, and it turned compressed
+        # data into a blob that claimed to be a cubin.
         if payload[:4] != ELF_MAGIC:
-            elf_start = payload[:MAX_ELF_PREFIX_BYTES].find(ELF_MAGIC)
-            if elf_start > 0:
-                logger.debug(
-                    "Fatbin entry {} payload prefixed by {} byte(s) before ELF magic; skipping prefix",
-                    entry_index,
-                    elf_start,
-                )
-                payload = payload[elf_start:]
-            else:
-                logger.warning(
-                    "Fatbin entry {} ELF payload does not start with ELF magic (first 8 bytes: {})",
-                    entry_index,
-                    payload[:8].hex(),
-                )
-                return None
+            logger.warning(
+                "Fatbin entry {} ELF payload does not start with ELF magic (first 8 bytes: {}, flags 0x{:x})",
+                entry_index,
+                payload[:8].hex(),
+                entry_flags,
+            )
+            return None
 
         target_arch = f"sm_{sm_version}{arch_suffix}" if sm_version else "unknown"
         # Include the container: entry numbering is global across the section,
@@ -558,7 +643,8 @@ class FatbinIngestPlugin:
             container_metadata={
                 "fatbin_container_index": container_index,
                 "fatbin_entry_index": entry_index,
-                "fatbin_compressed": compressed,
+                "fatbin_compressed": compression is not None,
+                "fatbin_compression": compression,
                 "fatbin_kind": kind,
                 "fatbin_sm_version": sm_version,
                 "fatbin_arch_variant": bool(arch_suffix),

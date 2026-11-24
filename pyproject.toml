@@ -57,6 +57,10 @@ dependencies = [
     # NVIDIA path drops every compressed entry, which in current toolkit
     # output is nearly all of them, so it is required rather than an extra.
     "zstandard>=0.21",
+    # CUDA 11.x/12.x compress fatbin entries with LZ4 instead. Without it those
+    # entries are skipped, and in CUDA 12.x output that is most of the
+    # cubins cuobjdump extracts.
+    "lz4>=4.0",
 ]
 
 [project.optional-dependencies]
@@ -133,4 +137,10 @@ warn_unused_ignores = true
 # is absent, so its import is deliberately untyped rather than stubbed here.
 [[tool.mypy.overrides]]
 module = "pefile"
+ignore_missing_imports = true
+
+# lz4 ships no type information either; the one call made into it is checked
+# by hand (the output length must equal the declared size).
+[[tool.mypy.overrides]]
+module = ["lz4", "lz4.block"]
 ignore_missing_imports = true
