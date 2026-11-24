@@ -37,7 +37,7 @@ __all__ = [
     "iter_plugins",
 ]
 
-__version__ = "0.1.1"
+__version__ = "0.1.2"
 
 
 def iter_plugins() -> list[ExtractorPlugin]:
