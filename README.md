@@ -177,4 +177,4 @@ Requires Python 3.11+.
 
 ## Licence
 
-AGPL-3.0-or-later. See [LICENSE](LICENSE).
+AGPL-3.0-or-later. Copyright (c) 2026 Christopher Wright. See [LICENSE](LICENSE).
