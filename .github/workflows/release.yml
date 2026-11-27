@@ -15,8 +15,8 @@ jobs:
   release:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5.6.0
         with:
           python-version: "3.12"
 
@@ -121,7 +121,7 @@ jobs:
       - name: Attest build provenance (best effort)
         id: attest
         continue-on-error: true
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be  # v2.4.0
         with:
           subject-path: "dist/*.whl"
 
@@ -134,8 +134,23 @@ jobs:
             echo "note=Artifacts are NOT attested (build provenance is unavailable for this repository). Verify with SHA256SUMS." >> $GITHUB_OUTPUT
           fi
 
+      # The release body is docs/release-notes/<tag>.md when that file exists
+      # ({{TAG_SHA}} in it becomes the tagged commit), followed by the
+      # attestation note. GitHub's generated changelog is appended after it.
+      - name: Release notes
+        run: |
+          set -euo pipefail
+          NOTES="$RUNNER_TEMP/release-notes.md"
+          : > "$NOTES"
+          if [ -f "docs/release-notes/${GITHUB_REF_NAME}.md" ]; then
+            sed "s/{{TAG_SHA}}/${GITHUB_SHA}/g" "docs/release-notes/${GITHUB_REF_NAME}.md" >> "$NOTES"
+            echo >> "$NOTES"
+          fi
+          echo "${{ steps.attestation_status.outputs.note }}" >> "$NOTES"
+          cat "$NOTES"
+
       - name: Create release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65  # v2.6.2
         with:
           files: |
             dist/*.whl
@@ -143,5 +158,4 @@ jobs:
             dist/sbom.cdx.json
             dist/SHA256SUMS
           generate_release_notes: true
-          body: |
-            ${{ steps.attestation_status.outputs.note }}
+          body_path: ${{ runner.temp }}/release-notes.md
