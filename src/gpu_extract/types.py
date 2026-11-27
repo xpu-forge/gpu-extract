@@ -63,9 +63,9 @@ class GPUCodeBlob:
           particular), ``vbios`` (a whole firmware image), and
           ``host_x86_oprom`` (an x86 option ROM, which is host code lifted out
           of a GPU firmware image).
-        * ``"unknown"``, meaning the plugin looked and could not tell. An
-          ``.metallib`` reads this because the AGX generation is not always
-          recoverable; a zebin with no ``.note.intelgt.compat`` reads it
+        * ``"unknown"``, meaning the plugin looked and could not tell. Apple
+          Metal shader code reads this because the AGX generation is not
+          always recoverable; a zebin with no ``.note.intelgt.compat`` reads it
           because IGC wrote the target nowhere else. It is deliberately not a
           guess at a nearby generation.
 

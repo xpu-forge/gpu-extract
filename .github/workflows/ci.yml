@@ -54,7 +54,7 @@ jobs:
 
       # Discovery is the package's contract. It must work from an installed
       # distribution, not just from a source checkout, and a plugin whose
-      # optional dependency is absent must not take the other 17 down with it.
+      # optional dependency is absent must not take the other 18 down with it.
       - name: Every plugin loads from its entry point
         run: |
           cd "$RUNNER_TEMP"
@@ -72,6 +72,9 @@ jobs:
       security-events: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          # The secret scan below reads every commit, not just the checkout.
+          fetch-depth: 0
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -90,7 +93,7 @@ jobs:
           pip-audit --skip-editable
 
       - name: Trivy filesystem scan
-        uses: aquasecurity/trivy-action@master
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25  # v0.36.0
         with:
           scan-type: fs
           scan-ref: .
@@ -106,10 +109,16 @@ jobs:
         with:
           sarif_file: trivy-results.sarif
 
+      # Scans the whole history reachable from HEAD on every event, rather than
+      # only the commits a push or pull request adds. The action and the CLI
+      # image it runs are both pinned.
       - name: Check for secrets
-        uses: trufflesecurity/trufflehog@main
+        uses: trufflesecurity/trufflehog@ea68ca03c865c5f324e86e849ced20ed3cf9dbbb  # v3.99.8
         with:
           path: .
+          base: ""
+          head: HEAD
+          version: 3.99.8
           extra_args: --only-verified
 
   # A stranger installing from a built distribution is the case most likely to

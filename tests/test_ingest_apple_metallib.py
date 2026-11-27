@@ -5,7 +5,8 @@
 
 Builds a byte-accurate minimal Mach-O carrying a ``__TEXT,__compute`` section of
 raw AGX code and asserts the ingest yields a ``vendor="apple"`` blob — the path
-that gets code out of ``.metallib`` / AOT Metal-shader images.
+that gets code out of Metal-shader Mach-O images. ``MTLB`` containers are not
+parsed, and there is no committed fixture, so this path is experimental.
 """
 
 from __future__ import annotations

@@ -434,7 +434,9 @@ def test_stripping_the_hsa_note_is_visible_at_all() -> None:
 
 #: The plugins the README marks experimental. Each is kept deliberately and
 #: none has a committed fixture -- the formats are undocumented and the sample
-#: images are not ours to publish.
+#: images are not ours to publish. The Apple Metal path is experimental too, but
+#: it lives inside ``macho_host``, which the NVIDIA Mach-O fixture covers, so it
+#: has no entry here.
 _EXPERIMENTAL = frozenset({"falcon", "gsp_riscv", "nvgi_vbios", "onnx", "tensorrt", "tflite"})
 
 

@@ -51,7 +51,7 @@ more is harmless.
 | **NVIDIA** | cubin, fatbin | the cubin itself; one blob per cubin inside a fatbin (PTX entries in a fatbin are skipped) |
 | **AMD** | code objects (`.co`/`.hsaco`), clang offload bundles, HIP fatbins | one blob per AMD entry; non-AMD entries are skipped |
 | **Intel** | ZE binaries (zebin) | the code object |
-| **Apple** | Metal shader Mach-O images, `.metallib` | raw AGX code from `__compute` / `__fragment` / `__vertex` / `__kernel` / `__visible`. `target_arch` is left `unknown` — the exact AGX generation is not always recoverable |
+| **Apple** | Metal shader Mach-O images — **experimental** | raw AGX code from `__compute` / `__fragment` / `__vertex` / `__kernel` / `__visible`. `target_arch` is left `unknown` — the exact AGX generation is not always recoverable. Real `.metallib` files (`MTLB` containers) are **not** parsed: they are not recognised and yield nothing |
 | **NVIDIA firmware** | GSP (RISC-V) — **experimental** | a wrapper blob, plus one per nested RISC-V ELF found in `.fwimage` |
 | | VBIOS / NVGI Option ROM — **experimental** | the whole image, plus one x86 blob per embedded legacy PCI Option ROM |
 | | Falcon microcontroller — **experimental** | the firmware blob. Heavy-Secure containers come out whole and are often encrypted; `container_format` says which |
@@ -122,7 +122,14 @@ synthesised containers and on input that is *not* theirs. That second half
 matters more than it sounds: each of these detects by name or by a short magic,
 and each has been caught claiming ordinary files.
 
-Everything not marked experimental is exercised by a committed fixture on every
+Apple Metal input is experimental for the same reason, although it is not a
+plugin of its own: it is a code path inside `macho_host`. The committed Mach-O
+fixture carries an NVIDIA fatbin, so it covers the plugin but not the AGX
+sections; those are tested only on a synthesised Mach-O. `MTLB` containers —
+what Xcode's `metal` toolchain actually writes as a `.metallib` — are not
+handled at all.
+
+Every plugin not marked experimental is exercised by a committed fixture on every
 test run — `test_every_non_experimental_plugin_has_a_committed_fixture` in
 `tests/test_ingest_matrix.py` fails if that stops being true.
 

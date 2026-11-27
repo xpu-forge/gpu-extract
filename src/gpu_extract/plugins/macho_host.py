@@ -110,9 +110,10 @@ _GPU_SECTION_PREFIXES: tuple[str, ...] = tuple(sorted(macho_names()))
 
 # Apple Metal shader code sections. Unlike the fatbin sections above (which
 # carry an *embedded container* handed to another plugin), these hold raw
-# AGX machine code directly — emitted by AOT-compiled ``.metallib`` /
-# Metal-shader Mach-O images. Matched as exact section names; ``__text``
-# (normal CPU code) is deliberately excluded.
+# AGX machine code directly, in Metal-shader Mach-O images. Matched as exact
+# section names; ``__text`` (normal CPU code) is deliberately excluded.
+# Experimental: tested only on a synthesised image. A ``.metallib`` in Apple's
+# ``MTLB`` container format is not a Mach-O and is not recognised here.
 _APPLE_AGX_SECTIONS: frozenset[str] = frozenset({"__compute", "__fragment", "__vertex", "__kernel", "__visible"})
 
 

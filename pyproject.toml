@@ -27,7 +27,8 @@ keywords = [
     "firmware",
 ]
 classifiers = [
-    # 0.1.0, and six of the eighteen plugins have no committed fixture.
+    # Six of the nineteen plugins have no committed fixture, and the Apple
+    # Metal path in macho_host has none either.
     "Development Status :: 3 - Alpha",
     "Intended Audience :: Developers",
     "Intended Audience :: Information Technology",
